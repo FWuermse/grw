@@ -61,5 +61,5 @@ theorem rewriteExample : setEq [1,2,3] [3,2,1] → setEq (addElem 4 [1,2,3]) (ad
   simp
   . sorry
   . sorry
-  simp [setEq]
-  sorry
+  try simp [setEq]
+  all_goals sorry

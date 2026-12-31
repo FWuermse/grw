@@ -33,8 +33,6 @@ example {r : relation α} {P : α → Prop} [Proper (r ⟹ flip impl) P] : r a a
   intros h finish
   grewrite [h]
   exact finish
-  -- TODO: missing tactics for Equiv rels in proof search
-  sorry
 
 example {f : α → α} [Proper (r ⟹ r) f] [Proper (r ⟹ flip impl) P] : r a a' → P (f a') → P (f a) := by
   intro h finish
@@ -47,8 +45,6 @@ example {a : α} {P : (α → α) → Prop} [Proper (pointwiseRelation α r ⟹ 
   intro h finish
   grewrite [h]
   exact finish
-  -- TODO: missing tactics for Equiv rels in proof search
-  sorry
 
 example {r : α → α → Prop} [Equiv r] : r a b → r b c → r a c := by
   intro rab rbc
@@ -111,9 +107,7 @@ variable [PER Rα] [PER Rβ]
 
 example (h: Rα a a') (finish: Pα a') : Pα a := by
   grewrite [h]
-  -- TODO add per tactics to proof search
   exact finish
-  sorry
 
 -- Rewrite a PER within itself
 /- Coq constraints ✓

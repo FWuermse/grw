@@ -5,8 +5,11 @@
 -/
 
 import Lean.Elab.Tactic
+import Lean.Meta.Tactic.Backtrack
 import Grw.Morphism
 import Batteries
+
+attribute [grw] Nat.le_trans Nat.lt_trans
 
 open Lean
 open Lean.Meta
@@ -131,32 +134,74 @@ private def tryClose (goals : List MVarId) : MetaM Bool := do
   else
     return false
 
-partial def dfs (goals : List MVarId) (hintDB : DiscrTree (Name × Nat)) (proofRel : Expr) : MetaM (List MVarId) := do
-  withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"goals remaining: {goals.length}") do
-  -- Try each goal recursively. This implicitly makes the order of constraints important
-  for goal in goals do
-    let rest := goals.filter (. != goal)
-    let goalType ← goal.getType
-    trace[Meta.Tactic.grewrite]m!"trying goal: {goalType}"
-    let mut s ← saveState
+/-- Rocq's typeclasses eauto uses prioritized depth-first resolution with
+unification, local hypotheses, and backtracking across dependent obligations
+(tactics/class_tactics.ml, Search.hints_tac and search_fixpoint). Reuse Lean's
+backtracking engine while retaining the existing grw database and priorities. -/
+def dfs (goals : List MVarId) (hintDB : DiscrTree (Name × Nat)) (proofRel : Expr) :
+    MetaM (List MVarId) := do
+  let sc ← Simp.Context.mkDefault
+  let definitions ← [``respectful, ``pointwiseRelation, ``forall_relation, ``impl, ``all,
+    ``flip, ``Subrelation].foldlM SimpTheorems.addDeclToUnfold {}
+  let sc := sc.setSimpTheorems (sc.simpTheorems.push definitions)
+  -- Rocq can retry stuck constraints after their shared relation is determined.
+  -- Lean exposes those relation holes explicitly, so resolve them first.
+  let (relations, constraints) ← goals.partitionM fun goal => do
+    forallTelescopeReducing (← goal.getType) fun xs body =>
+      pure (xs.size ≥ 2 && body == .sort 0)
+  let next (goal : MVarId) : MetaM (Meta.Iterator (List MVarId)) := goal.withContext do
+    let goalType ← instantiateMVars (← goal.getType)
+    let hints ← hintDB.getMatch goalType
+    let hints := hints.insertionSort fun (_, p₁) (_, p₂) => p₁ > p₂
+    let applyHint (name : Name) : MetaM (List MVarId) := do
+      let .ok subgoals ← tryHyp goal (← mkConstWithFreshMVarLevels name) | failure
+      pure subgoals
+    let hintTactics := hints.toList.map fun (name, _) => applyHint name
+    let locals ← getLocalHyps
+    let localTactics := locals.toList.map fun hyp => goal.apply hyp
+    let mut alternatives := [
+      do goal.assumption; pure [],
+      do (← goal.constructor { newGoals := .all }).forM MVarId.assumption; pure []]
     if ← relCmp goalType (← inferType proofRel) then
-      if let .ok subgoals ← tryHyp goal proofRel then
-        let res ← dfs (subgoals ++ rest) hintDB proofRel
-        if res.isEmpty || (← tryClose res) then
-          return res
-    let hintEntries ← hintDB.getMatch goalType
-    let hintEntries := hintEntries.insertionSort fun (_, p1) (_, p2) => p1 > p2
-    let (names, prios) := hintEntries.unzip
-    let matchingHints ← names.mapM mkConstWithFreshMVarLevels
-    for ((name, matchingHint), prio) in names.zip matchingHints |>.zip prios do
-      trace[Meta.Tactic.grewrite]m!"⏩ goal {goalType} matches hint: {name}, apply {prio}%"
-      if let .ok subgoals ← tryHyp goal matchingHint then
-        let res ← dfs (subgoals ++ rest) hintDB proofRel
-        if res.isEmpty || (← tryClose res) then
-          return res
-    if !(← goal.isAssignedOrDelayedAssigned) then
-      s.restore
-  return goals
+      alternatives := alternatives ++ [goal.apply proofRel]
+    if ← relCmp goalType goalType then
+      alternatives := alternatives ++ [goal.apply (← mkConstWithFreshMVarLevels ``Eq)]
+    -- As in eauto, try closing facts before recursive resolution rules.
+    alternatives := alternatives ++ hintTactics.map fun action => do
+      let subgoals ← action
+      unless subgoals.isEmpty do failure
+      pure []
+    -- Rocq tries partial application and subrelation before generic normalization.
+    if goalType.getAppFn.isConstOf ``Proper then
+      let fn := goalType.getAppArgs.back!
+      if fn.isApp && hints.any (fun hint => hint.1 == ``Reflexive_partial_app_morphism) then
+        alternatives := alternatives ++ [applyHint ``Reflexive_partial_app_morphism]
+      if hints.any (fun hint => hint.1 == ``subrelation_proper) && (← locals.anyM fun hyp => do
+          let type ← inferType hyp
+          pure (type.getAppFn.isConstOf ``Proper && type.getAppArgs.back! == fn)) then
+        alternatives := alternatives ++ [applyHint ``subrelation_proper]
+    alternatives := alternatives ++ [
+      do goal.inferInstance; pure [],
+      do goal.refl; pure [],
+      do
+        let (result, _) ← simpAll goal sc
+        if result == some goal then failure else pure result.toList] ++ localTactics ++ [
+      do pure [(← goal.intro1P).2],
+      goal.constructor { newGoals := .all }] ++ hintTactics
+    return (← Meta.Iterator.ofList alternatives).filterMapM fun action =>
+      goal.withContext (observing? action)
+  -- Bound unsuccessful branches without exhausting the enclosing proof's budget.
+  let options ← getOptions
+  let maxHeartbeats := synthInstance.maxHeartbeats.get options * 1000
+  let saved ← saveState
+  let some result ← tryCatchRuntimeEx
+    (withCurrHeartbeats <| withTheReader Core.Context
+      (fun ctx => { ctx with maxHeartbeats }) <| observing? do
+        Lean.Meta.Tactic.Backtrack.backtrack { maxDepth := synthInstance.maxSize.get options }
+          `Meta.Tactic.grewrite next (relations ++ constraints))
+    (fun _ => do saved.restore; pure none)
+    | return goals
+  return result
 
 def search (Ψ : List MVarId) (prf : Expr) (proofRel : Expr) (d : Option LocalDecl)
     (introducedFrom : Nat := 0) : TacticM Unit := do
