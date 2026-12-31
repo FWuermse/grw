@@ -170,6 +170,8 @@ partial def subterm (t : Expr) (desiredRel : Option Expr) (l2r : Bool) (depth : 
         let rel ← mkFreshExprMVar <| ← mkAppM ``relation #[← inferType t]
         let prf ← appArgs.foldrM (fun (_, T) acc => mkAppM ``pointwiseRelation #[T, acc]) rel
         let sub ← mkFreshExprMVar <| ← mkAppM ``Subrel #[res.rewCar, prf]
+        Ψ := Ψ ++ [sub.mvarId!]
+        let headGoals := res.rewMVars
         let p ← mkAppOptM ``Subrel.subrelation <| #[none, none, none, sub, none, none, res.rewPrf] ++ appArgs.map fun (t, _) => .some t
         u := mkAppN res.rewTo <| appArgs.map Prod.fst
         let (Ψ'', snd) ← subterm u desiredRel l2r (depth + 1)
@@ -188,9 +190,9 @@ partial def subterm (t : Expr) (desiredRel : Option Expr) (l2r : Bool) (depth : 
           let tr ← mkFreshExprMVar <| ← mkAppOptM ``Transitive #[none, rel]
           let p ← mkAppOptM ``Transitive.trans #[none, none, tr, t, u, res.rewTo, p₁, p₂]
           trace[Meta.Tactic.grewrite] "{srep depth} |APP - MULTI f RW {t}"
-          return (Ψ ++ Ψ'' ++ Ψ₁ ++ Ψ₂ ++ [tr.mvarId!], .success ⟨rel, t, res.rewTo, p, []⟩)
+          return (Ψ ++ Ψ'' ++ Ψ₁ ++ Ψ₂ ++ [tr.mvarId!], .success ⟨rel, t, res.rewTo, p, headGoals ++ res.rewMVars⟩)
         trace[Meta.Tactic.grewrite] "{srep depth} |APP - SINGLE f RW {t}"
-        return (Ψ ++ [rel.mvarId!], .success ⟨rel, t, u, p, []⟩)
+        return ([rel.mvarId!, sub.mvarId!], .success ⟨rel, t, u, p, headGoals⟩)
       for (t, T) in appArgs do
         let desiredRel ← mkFreshExprMVar <| ← mkAppM ``relation #[T]
         let (Ψ', res) ← subterm t desiredRel l2r (depth+1) ρ

@@ -5,5 +5,6 @@
 -/
 
 import GrwTest.ConstraintGeneration.CoqConstraintComparison
+import GrwTest.ConstraintGeneration.FunctionHead
 import GrwTest.TestsGrewrite
 import GrwTest.SetEq
