@@ -106,24 +106,6 @@ private def unify (t : Expr) (l2r : Bool) : RWM := do
   return ([], .success ⟨rel, t, if l2r then rhs else lhs, prf, holes.toList⟩)
 
 /--
-Note from paper:
-The variant unify∗ ρ(Γ, Ψ, τ ) tries unification on all subterms and succeeds if at least one
-unification does. The function unify(Γ, Ψ, t, u) does a standard unification of t and u.
--/
-private def unifyStar (t : Expr) (l2r : Bool) : RWM := do
-  let ρ ← read
-  let lhs := if l2r then ρ.c1 else ρ.c2
-  let rhs := if l2r then ρ.c2 else ρ.c1
-  let b ← IO.mkRef false
-  forEachExpr t fun t' => do
-    b.set <| (← isDefEq lhs t') || (← b.get)
-  if ← b.get then
-    let subgoals ← ρ.holes.filterM fun mv => do pure !(← mv.isAssignedOrDelayedAssigned)
-    pure ([], RewriteResult.success ⟨ρ.rel, t, rhs, ρ.prf, subgoals.map mkMVar⟩)
-  else
-    pure ([], .id)
-
-/--
 Sozeau (2009), Sub/AppSub, pp. 51–54: retain the coercion obligation
 when the generated relation differs from the enclosing relation. Explicit
 endpoints keep the directed proof free of additional inference holes.
@@ -194,6 +176,35 @@ private partial def applicationSignature (type : Expr) (args : Array Expr)
       argumentRelations := #[some actual] ++ rest.argumentRelations
       constraints := constraints ++ rest.constraints }
   build type 0 #[] #[]
+
+/-- Close generated obligations before leaving a binder. Close type dependencies
+first and remember their replacements, so each hole remains shared and no
+local variable escapes through a metavariable declaration. -/
+private partial def closeBinderConstraints (x : Expr) (outer : Meta.Context)
+    (constraints : List MVarId) (result : RewriteResultInfo) :
+    MetaM (List MVarId × List Expr) := do
+  let rec close (id : MVarId) : StateT (Std.HashMap MVarId MVarId) MetaM MVarId := do
+    if let some closed := (← get).get? id then return closed
+    if ← id.isAssignedOrDelayedAssigned then return id
+    let decl ← id.getDecl
+    unless decl.lctx.contains x.fvarId! do return id
+    for dependency in ← getMVars (← instantiateMVars decl.type) do
+      discard <| close dependency
+    let type ← mkForallFVars #[x] (← instantiateMVars decl.type)
+    let closed ← mkFreshExprMVarAt outer.lctx outer.localInstances type
+    id.assign (mkApp closed x)
+    modify (·.insert id closed.mvarId!)
+    return closed.mvarId!
+  let ruleIds ← result.rewMVars.flatMapM fun e => return (← getMVars e).toList
+  let action : StateT (Std.HashMap MVarId MVarId) MetaM Unit := do
+    for id in constraints ++ ruleIds ++ (← getMVars result.rewPrf).toList do
+      discard <| close id
+  let (_, closed) ← action.run {}
+  let mut constraints := constraints.map fun id => closed.getD id id
+  for (id, replacement) in closed.toList do
+    unless ruleIds.contains id || constraints.contains replacement do
+      constraints := constraints ++ [replacement]
+  return (constraints.eraseDups, ruleIds.map fun id => mkMVar (closed.getD id id))
 
 /-- Traverse original occurrences and return a directed proof skeleton with
 all generated constraints. Replacements are never visited again. -/
@@ -297,38 +308,42 @@ partial def subterm (t : Expr) (desiredRel : Option Expr) (l2r : Bool) (depth : 
     if let some proper := proper? then Ψ := Ψ ++ [proper]
     return (Ψ.eraseDups, .success
       ⟨info.resultRelation, t, u, mkAppN p prfArgs, rewMVars⟩)
-  | .lam n T _b i => do
-    trace[Meta.Tactic.grewrite] "{srep depth} |LAM {t}"
-    lambdaTelescope t fun _xs b => do
-      let (Ψ, .success ⟨S, _, b, p, subgoals⟩) ← subterm b none l2r (depth+1) ρ | return ([], .id)
-      let car ← match ← inferType S with
-      | .forallE _ T _ _ => pure T -- TODO: test this case
-      | .app _ car => pure car
-      | _ => throwError m!"{S} in {t} must be a relation."
-      let S ← mkAppM ``pointwiseRelation #[car, S]
-      let p := .lam n T p i
-      let u := .lam n T b i
-      pure (Ψ, .success ⟨S, t, u, p, subgoals⟩)
-  | .forallE n T b i => do
-    if let .some (α, β) := t.arrow? then
-      trace[Meta.Tactic.grewrite] "{srep depth} |Arrow {t}"
-      let (Ψ, .success ⟨S, _, b, p, subgoals⟩) ← subterm (mkApp2 (mkConst ``impl) α β) desiredRel l2r (depth+1) | pure ([], .id)
-      let .app (.app _ α) β := b | throwError "Rewrite of `Impl α β` resulted in a different (thus wrong) type."
-      let u ← mkArrow α β
-      return (Ψ, .success ⟨S, t, u, p, subgoals⟩)
-    else
-      trace[Meta.Tactic.grewrite] "{srep depth} |PI {t}"
-      let (Ψ', res) ← unifyStar T l2r
-      match res with
-      | .success info => return (Ψ', .success info)
-      | .id =>
-        let (Ψ, .success ⟨S, _, .app _ (.lam n T b i), p, subgoals⟩) ← subterm (← mkAppM ``all #[T, .lam n T b i]) none l2r (depth+1)
-          | throwError "Rewrite of `all λ x ↦ y` resulted in a different (thus wrong) type."
-        let u := .forallE n T b i
-        pure (Ψ, .success ⟨S, t, u, p, subgoals⟩)
-  | _ => do
-    trace[Meta.Tactic.grewrite] "{srep depth} |ATOM {t}"
-    pure ([], .id)
+  | .lam n domain body bi => do
+    let outer ← (read : MetaM Meta.Context)
+    withLocalDecl n bi domain fun x => do
+      let body := body.instantiate1 x
+      let bodyType ← inferType body
+      let expected ← if bodyType.containsFVar x.fvarId! then pure none else do
+        let rel ← mkFreshExprMVarAt outer.lctx outer.localInstances (← mkAppM ``relation #[bodyType])
+        pure (some rel)
+      let (constraints, .success result) ← subterm body expected l2r (depth + 1) ρ
+        | return ([], .id)
+      let (constraints, ruleGoals) ← closeBinderConstraints x outer constraints result
+      let rel ← instantiateMVars result.rewCar
+      let rel ← if rel.containsFVar x.fvarId! then
+          mkAppM ``forall_relation #[← mkLambdaFVars #[x] rel]
+        else mkAppM ``pointwiseRelation #[domain, rel]
+      let replacement ← mkLambdaFVars #[x] (← instantiateMVars result.rewTo)
+      let proof ← mkLambdaFVars #[x] (← instantiateMVars result.rewPrf)
+      return (constraints, .success ⟨rel, t, replacement, proof, ruleGoals⟩)
+  | .forallE n domain body bi => do
+    if let some (domain, range) := t.arrow? then
+      if (← isProp domain) && (← isProp range) then
+        let reified := mkApp2 (mkConst ``impl) domain range
+        let (constraints, .success result) ← subterm reified desiredRel l2r (depth + 1) ρ
+          | return ([], .id)
+        let .app (.app _ domain') range' := result.rewTo
+          | throwError "Rewriting implication changed its outer constructor"
+        return (constraints, .success { result with rewFrom := t, rewTo := ← mkArrow domain' range' })
+    unless ← isProp t do return ([], .id)
+    let reified ← mkAppM ``all #[domain, .lam n domain body bi]
+    let (constraints, .success result) ← subterm reified desiredRel l2r (depth + 1) ρ
+      | return ([], .id)
+    let predicate := result.rewTo.getAppArgs.back!
+    let replacement ← withLocalDecl n bi domain fun x => do
+      mkForallFVars #[x] (← whnf (mkApp predicate x))
+    return (constraints, .success { result with rewFrom := t, rewTo := replacement })
+  | _ => return ([], .id)
 
 declare_syntax_cat rw
 syntax ("←")? ident : rw
