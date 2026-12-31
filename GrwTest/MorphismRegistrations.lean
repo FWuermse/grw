@@ -60,6 +60,49 @@ example {A : Sort u} {B : A → Sort v} (R S : ∀ a, relation (B a))
     Normalizes (forall_relation R) (flip (forall_relation S)) := by
   solve_grw (forall_relation R)
 
+-- Real rewrite proofs: the registered arithmetic morphisms must close all constraints.
+example (a b : Nat) (h : a ≤ b) : a + 5 ≤ b + 5 := by
+  grewrite [h]
+  exact Nat.le_refl _
+
+example (a b : Nat) (h : a ≤ b) : a * 5 ≤ b * 5 := by
+  grewrite [h]
+  exact Nat.le_refl _
+
+example (a b c : Nat) (h : a < b) (finish : c < a + 5) : c < b + 5 := by
+  grewrite [← h]
+  exact finish
+
+example (a b c : Nat) (h : a ≤ b) (finish : c ≤ a ^ 3) : c ≤ b ^ 3 := by
+  grewrite [← h]
+  exact finish
+
+example (a b c : Int) (h : a ≤ b) (finish : c ≤ a + 5) : c ≤ b + 5 := by
+  grewrite [← h]
+  exact finish
+
+example (a b c : Int) (h : a < b) (finish : c < a + 5) : c < b + 5 := by
+  grewrite [← h]
+  exact finish
+
+example (c : Int) (hc : 0 ≤ c) : Proper (Int.le ⟹ Int.le) (Int.mul c) := by
+  solve_grw Int.le
+
+example (c : Int) (hc : 0 < c) : Proper (Int.lt ⟹ Int.lt) (Int.mul c) := by
+  solve_grw Int.lt
+
+example (c : Nat) (hc : 0 < c) : Proper (Nat.lt ⟹ Nat.lt) (Nat.mul c) := by
+  solve_grw Nat.lt
+
+-- Negative and zero coefficients must not acquire false monotonicity instances.
+example : True := by
+  fail_if_success have : Proper (Int.le ⟹ Int.le) (Int.mul (-1)) := by solve_grw Int.le
+  trivial
+
+example : True := by
+  fail_if_success have : Proper (Nat.lt ⟹ Nat.lt) (Nat.mul 0) := by solve_grw Nat.lt
+  trivial
+
 -- Rocq's equality-based div/mod/pow registrations are covered by congruence.
 example (a b n : Nat) (h : a = b) : (a / n) ^ 2 % n = (b / n) ^ 2 % n := by
   grewrite [h]

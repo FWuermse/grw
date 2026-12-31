@@ -7,6 +7,7 @@
 import Lean.Elab.Tactic
 import Lean.Meta.Tactic.Backtrack
 import Grw.Morphism
+import Grw.Arithmetic
 import Batteries
 
 attribute [grw] Nat.le_trans Nat.lt_trans
