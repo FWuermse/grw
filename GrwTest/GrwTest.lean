@@ -11,3 +11,4 @@ import GrwTest.ProofSearch
 import GrwTest.MorphismRegistrations
 import GrwTest.TestsGrewrite
 import GrwTest.SetEq
+import GrwTest.Upstream
