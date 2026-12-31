@@ -6,9 +6,10 @@
 
 import Grw.Tactic
 
+namespace GrwTest.Basic.Rewriting
+
 section Examples
 
-set_option trace.Meta.Tactic.grewrite true
 
 /-
 This test checks whether some of the rewrite tests I collected from Coq's test lib an other sources succeed. All tests that are still marked with `sorry` do emit the correct proofs and constraints but the proof search does not solve all constraints. The ones not containing a `sorry` work as expected.
@@ -355,3 +356,5 @@ example {r : α → α → Prop} [Equiv r] : r b a → r b c → r a c := by
   repeat sorry
 
 end Examples
+
+end GrwTest.Basic.Rewriting

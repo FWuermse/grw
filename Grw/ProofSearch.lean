@@ -16,26 +16,6 @@ open Lean
 open Lean.Meta
 open Lean.Elab.Tactic
 open Attribute
-/--
-See (https://github.com/coq/coq/pull/13969)[Coq]
--/
-private def inferRelation (goal : MVarId) (name : Name) : MetaM <| List MVarId := do
-  let type ← goal.getType
-  let .app (.const ``relation _) (.sort 0) := type | throwError "Cannot infer relation"
-  goal.apply <| ← mkConstWithFreshMVarLevels name
-
-private def solveRespectfulN (goal : MVarId) : MetaM MVarId := do
-  -- check if goal is isolated respectful chain
-  let type ← goal.getType
-  let isLam := (← whnf type.getAppFn).isLambda
-  let type ← inferType type.getAppFn
-  if let .app (.const ``relation _) arrow := type then
-    if (← whnf arrow).arrow?.isSome && isLam then
-      let subgoal ← unfoldTarget goal ``respectful
-      let subgoal ← subgoal.intros
-      return subgoal.snd
-  throwError m!"{type} is not of type (τ₀ ⟹ ... ⟹ τₙ)"
-
 private def unfoldName (name : Name) (goal : MVarId) : MetaM MVarId := do
   let type ← goal.getType
   let hasFlip := type.find? (
@@ -46,94 +26,29 @@ private def unfoldName (name : Name) (goal : MVarId) : MetaM MVarId := do
     return ← unfoldTarget goal name
   throwError m!"No definition {name} occurs in term {type}"
 
-private def unfoldSymRflTran (goal : MVarId) : MetaM MVarId := do
-  for constructor in [``Reflexive.mk, ``Symmetric.mk, ``Transitive.mk] do
-    try
-      let unfoldRefl := mkConstWithFreshMVarLevels constructor
-      let subgoals ← commitIfNoEx do goal.apply (← unfoldRefl)
-      let subgoals ← subgoals.mapM MVarId.intros
-      -- TODO: does invariant subgoal.length == 1 hold?
-      return subgoals.get! 0 |>.snd
-    catch _ =>
-      continue
-  throwError "All constructors failed"
-
 abbrev NewGoalsM := MetaM <| List MVarId
 
 private def tryTactic (subgoals : List MVarId) (name : String) (tactic : MVarId → MetaM MVarId) : NewGoalsM := do
   withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"Try tactic {name}") do
-  let mut subgoals := subgoals
-  for goal in subgoals do
+  subgoals.mapM fun goal => do
     try
       let unfolded ← tactic goal
-      subgoals := subgoals.replace goal unfolded
       trace[Meta.Tactic.grewrite]m!"✅️ applied tactic {name} on {← goal.getType}, now: {← unfolded.getType}"
+      return unfolded
     catch _ =>
       trace[Meta.Tactic.grewrite]m!"No progress with {name}: {← goal.getType}"
-  return subgoals
+      return goal
 
-private def tryHyp (goal : MVarId) (hyp : Expr) : MetaM <| Except MVarId <| List MVarId := do
-  withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"Try hyp {hyp}") do
-  let mut subgoals := []
-  try
-    subgoals ← goal.apply hyp
-    trace[Meta.Tactic.grewrite]m!"✅️ applied hint {hyp}"
-    return .ok subgoals
-  catch e =>
-    trace[Meta.Tactic.grewrite]m!"\t❌️ Could not apply hint: \n\t {e.toMessageData}"
-    return .error goal
+private def relationCarrier? : Expr → Option Expr
+  | .app (.const ``relation _) T => some T
+  | .forallE _ T (.forallE _ T' body _) _ =>
+    if T == T' && body == .sort 0 then some T else none
+  | _ => none
 
 private def relCmp (a b : Expr) : MetaM Bool := do
-  let T₁ ← match a with
-  | .app (.const ``relation _) T => pure T
-  | .forallE _ T (.forallE _ T' b _) _ =>
-    if T == T' && b == .sort 0 then
-      pure T
-    else
-      return false
-  | _ => return false
-  let T₂ ← match b with
-  | .app (.const ``relation _) T => pure T
-  | .forallE _ T (.forallE _ T' b _) _ =>
-    if T == T' && b == .sort 0 then
-      pure T
-    else
-      return false
-  | _ => return false
+  let some T₁ := relationCarrier? a | return false
+  let some T₂ := relationCarrier? b | return false
   return T₁ == T₂
-
-private def tryClose (goals : List MVarId) : MetaM Bool := do
-  withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"Try close") do
-  for goal in goals do
-    try
-      goal.assumption
-      trace[Meta.Tactic.grewrite]m!"✅️ assumption solved goal {← goal.getType}"
-    catch _ =>
-      trace[Meta.Tactic.grewrite]m!"❌️ Assumption on {← goal.getType} failed"
-  if goals.isEmpty then
-    trace[Meta.Tactic.grewrite]"🏁 no more open goals"
-    return true
-  /-
-  TODO: store tactics based on what they could possibly simplify (e.G. Proper for solveProper)
-  Check mathlib for tactic registration. (see Lean.registerTagAttribute, persistantEnvExtension)
-  Env extension as discrtree (check simp attribute)
-  serialise Discrtree keys
-  -/
-  let mut subgoals := goals
-  subgoals ← tryTactic subgoals "unfoldSRT" (unfoldSymRflTran)
-  subgoals ← tryTactic subgoals "⟹...⟹" (solveRespectfulN)
-  subgoals ← tryTactic subgoals "unfold flip" (unfoldName ``flip)
-  subgoals ← tryTactic subgoals "unfold impl" (unfoldName ``impl)
-  let sc ← Simp.Context.mkDefault
-  subgoals ← tryTactic subgoals "simp_all" fun g => do
-    match ← simpAll g sc with
-    | (.some r, _) => pure r
-    | (_, _) => throwError "simp_all made no progress"
-  if subgoals.isEmpty then
-    trace[Meta.Tactic.grewrite]"🏁 no more open goals"
-    return true
-  else
-    return false
 
 /-- Rocq's typeclasses eauto uses prioritized depth-first resolution with
 unification, local hypotheses, and backtracking across dependent obligations
@@ -161,7 +76,7 @@ def dfs (goals : List MVarId) (hintDB : DiscrTree (Name × Nat)) (proofRel : Exp
     let hints := hints.insertionSort fun (n₁, p₁) (n₂, p₂) =>
       p₁ > p₂ || (p₁ == p₂ && n₁ == ``eq_proper_proxy && n₂ != ``eq_proper_proxy)
     let applyHint (name : Name) : MetaM (List MVarId) := do
-      let .ok subgoals ← tryHyp goal (← mkConstWithFreshMVarLevels name) | failure
+      let subgoals ← goal.apply (← mkConstWithFreshMVarLevels name)
       -- Discharge supplied premises and, as in core solve_by_elim, known instances.
       subgoals.filterM fun subgoal =>
         try subgoal.assumption; pure false catch _ =>
@@ -229,10 +144,7 @@ def search (Ψ : List MVarId) (prf : Expr) (proofRel : Expr) (d : Option LocalDe
     return (← id.getDecl).index >= introducedFrom
   if let .some d := d then
     let goal ← getMainGoal
-    let newExpr := Expr.app prf d.toExpr
-    let (_, goal) ← goal.assertHypotheses #[{userName := d.userName, type := ← inferType newExpr, value := newExpr}]
-    -- Check other APIs to preserve sequence (may me part of the Hypotheses APIs)
-    let goal ← goal.tryClear d.fvarId
+    let { mvarId := goal, .. } ← goal.replace d.fvarId (mkApp prf d.toExpr)
     let obligations ← obligations.filterM fun id => return !(← id.isAssignedOrDelayedAssigned)
     replaceMainGoal (goal :: obligations)
     logInfo "right-to-left RW!"

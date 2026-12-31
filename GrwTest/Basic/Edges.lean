@@ -9,10 +9,10 @@ import Grw.Tactic
 /-!
 Assertions accompanying the upstream collection. These check observable rewrite
 results and constraint generation with completed proofs.
-The connective cases extend Rocq's setoid tests. See the adjacent README for sources.
+The connective cases extend Rocq's setoid tests. See GrwTest/README.md for sources.
 -/
 
-namespace GrwTest.Upstream.Edges
+namespace GrwTest.Basic.Edges
 
 set_option linter.unusedVariables false
 
@@ -98,4 +98,4 @@ theorem unchangedPrefixConstraint {A B : Type} (r : relation B)
   assert_constraints [h] (Proper (r ⟹ flip impl) (F a));
   exact finish
 
-end GrwTest.Upstream.Edges
+end GrwTest.Basic.Edges

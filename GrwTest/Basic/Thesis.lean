@@ -10,11 +10,11 @@ import Batteries.Tactic.OpenPrivate
 open Lean Meta Elab Tactic
 open private toHypInfo from Grw.Tactic
 
-/-! Run directly with `lake env lean GrwTest/Upstream/Comparison/ThesisChecks.lean`.
+/-! Run directly with `lake env lean GrwTest/Basic/Thesis.lean`.
 These checks document the thesis review.
 The generated skeletons may contain obligations. Every enclosing theorem is complete. -/
 
-namespace GrwTest.Upstream.Comparison.ThesisChecks
+namespace GrwTest.Basic.Thesis
 
 universe u
 
@@ -91,4 +91,4 @@ example (f : Nat → Nat) (k : (Nat → Nat) → (Nat → Nat)) (a : Nat)
       (mkApp (mkApp k f) a)
   exact congrArg (fun t => t a) h
 
-end GrwTest.Upstream.Comparison.ThesisChecks
+end GrwTest.Basic.Thesis

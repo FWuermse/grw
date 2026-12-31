@@ -4,4 +4,6 @@
   Authors: Florian Würmseer
 -/
 
-import GrwTest.GrwTest
+import GrwTest.Basic
+import GrwTest.RocqParity
+import GrwTest.Advanced

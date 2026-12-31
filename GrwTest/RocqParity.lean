@@ -4,6 +4,6 @@
   Authors: Florian Würmseer
 -/
 
-import GrwTest.Upstream.Rocq
-import GrwTest.Upstream.Mathlib
-import GrwTest.Upstream.Edges
+import GrwTest.RocqParity.Rewriting
+import GrwTest.RocqParity.Constraints
+import GrwTest.RocqParity.ProofSearch

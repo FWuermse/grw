@@ -47,18 +47,15 @@ structure RewriteResultInfo where
 /--
 Information about the lemma used in a rewrite (e.g. `h` for `grewrite [h]`).
 
-`prf` applies the lemma to fresh parameters, recorded in `holes`. Its type is
-`rel c1 c2`, with both endpoints in `car`. `source` retains the uninstantiated
-lemma.
+`prf` applies the lemma to fresh parameters. Its type is
+`rel c1 c2`, with both endpoints sharing a carrier. `source` retains the
+uninstantiated lemma.
 -/
 structure HypInfo where
   prf : Expr
-  car : Expr
   rel : Expr
-  sort : Bool -- Even required? Does it matter in Lean?
   c1 : Expr -- Lhs of rel
   c2 : Expr -- Rhs of rel
-  holes : List MVarId
   source : Expr -- Uninstantiated theorem, refreshed at every occurrence.
   relationLCtx : LocalContext
   relationInstances : LocalInstances
@@ -71,8 +68,7 @@ private def toHypInfo (term : Expr) : MetaM HypInfo := do
   let car ← inferType lhs
   unless ← isDefEq (← inferType rhs) car do
     throwError "The rewrite relation must have the same carrier on both sides"
-  pure ⟨mkAppN term exprs, car, r, lhs.isSort, lhs, rhs,
-    exprs.toList.map Expr.mvarId!, term, ← getLCtx, ← getLocalInstances⟩
+  pure ⟨mkAppN term exprs, r, lhs, rhs, term, ← getLCtx, ← getLocalInstances⟩
 
 
 /--
@@ -85,8 +81,8 @@ inductive RewriteResult where
 
 abbrev RWM  := ReaderT HypInfo MetaM <| List MVarId × RewriteResult
 
-private def srep : Nat → String
-  | n => n.fold (fun _ _ s => s ++ "  ") ""
+private def srep (n : Nat) : String :=
+  String.mk (List.replicate (2 * n) ' ')
 
 /-- Sozeau (2009), §3.3, pp. 57–58: instantiate the lemma independently
 at each occurrence. Lean's depth scope keeps target metavariables rigid. -/
@@ -221,8 +217,7 @@ private def normalizeBoolMatcher (t : Expr) : MetaM (Expr × Option Expr) := do
     let yes ← whnf (t.replace fun e => if e == discr then some (mkConst ``Bool.true) else none)
     let no ← whnf (t.replace fun e => if e == discr then some (mkConst ``Bool.false) else none)
     let condition ← mkEq discr (mkConst ``Bool.true)
-    let decision ← synthInstance (mkApp (mkConst ``Decidable) condition)
-    let normalized ← mkAppOptM ``ite #[some type, some condition, some decision, some yes, some no]
+    let normalized ← mkAppM ``ite #[condition, yes, no]
     let goal ← mkFreshExprMVar (← mkEq t normalized)
     for branch in ← goal.mvarId!.cases discr.fvarId! do
       branch.mvarId.refl
@@ -239,10 +234,8 @@ private def rewriteMatcher (t : Expr) (l2r : Bool) : RWM := do
   let found ← IO.mkRef (none : Option (List MVarId × RewriteResultInfo))
   forEachExpr' subject fun candidate => do
     if (← found.get).isSome then return false
-    let escaped (e : Expr) := e.hasLooseBVars || (e.find? fun e =>
-      match e with
-      | .fvar id => !outer.lctx.contains id
-      | _ => false).isSome
+    let escaped (e : Expr) := e.hasLooseBVars ||
+      !(Lean.collectFVars {} e).fvarIds.all outer.lctx.contains
     if escaped candidate || escaped (← inferType candidate) then return true
     let attempt ← commitWhenSome? (m := MetaM) do
       let (_, .success result) ← withLCtx outer.lctx outer.localInstances <| unify candidate l2r ρ
@@ -509,10 +502,7 @@ private def assertConstraints (ps : TSyntax `grw_assert) (ts : Syntax.TSepArray 
       -- Check if p can be applied
       if let some l := location then
         let _ ← withoutModifyingState do
-          let newExpr := Expr.app p l.toExpr
-          let (_, goal) ← goal.assertHypotheses #[{userName := l.userName, type := ← inferType newExpr, value := newExpr}]
-          -- Check other APIs to preserve sequence (may me part of the Hypotheses APIs)
-          let goal ← goal.tryClear l.fvarId
+          let { mvarId := goal, .. } ← goal.replace l.fvarId (mkApp p l.toExpr)
           replaceMainGoal [goal]
       else
         let _ ← withoutModifyingState do

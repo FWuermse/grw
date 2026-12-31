@@ -7,7 +7,8 @@
 import Grw.Tactic
 import Grw.Attribute
 
-set_option trace.Meta.Tactic.grewrite true
+
+namespace GrwTest.Basic.SetEq
 
 def setEq {α : Type} : List α → List α → Prop :=
   fun l1 l2 => ∀ x, x ∈ l1 <-> x ∈ l2
@@ -63,3 +64,5 @@ theorem rewriteExample : setEq [1,2,3] [3,2,1] → setEq (addElem 4 [1,2,3]) (ad
   . sorry
   try simp [setEq]
   all_goals sorry
+
+end GrwTest.Basic.SetEq

@@ -8,7 +8,7 @@ import Grw.Tactic
 
 open Lean Meta Elab Tactic
 
-namespace GrwTest.MorphismRegistrations
+namespace GrwTest.Basic.Morphisms
 
 /-- Resolve the actual goal through the registered grw database. -/
 elab "solve_grw " rel:term : tactic => withMainContext do
@@ -108,4 +108,4 @@ example (a b n : Nat) (h : a = b) : (a / n) ^ 2 % n = (b / n) ^ 2 % n := by
   grewrite [h]
   rfl
 
-end GrwTest.MorphismRegistrations
+end GrwTest.Basic.Morphisms

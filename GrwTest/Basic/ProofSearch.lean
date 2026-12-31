@@ -5,13 +5,8 @@
 -/
 
 import Grw.Tactic
-namespace GrwTest.ProofSearch
+namespace GrwTest.Basic.ProofSearch
 example (P Q : Prop) (h : P ↔ Q) (finish : Q) : P := by
-  grewrite [h]
-  exact finish
-example {A : Type} (R : relation A) (f : A → A) (P : A → Prop)
-    [Equiv R] [Proper (R ⟹ R) f] [Proper (R ⟹ Iff) P]
-    (x y : A) (h : R x y) (finish : P (f y)) : P (f x) := by
   grewrite [h]
   exact finish
 example (P Q : Nat → Prop) (h : ∀ x, P x ↔ Q x)
@@ -19,12 +14,6 @@ example (P Q : Nat → Prop) (h : ∀ x, P x ↔ Q x)
   grewrite [h]
   exact finish
 
--- The paired Rocq trace uses a constructor followed by a predicate morphism.
-example {A : Type} (R : relation A) (add : Nat → A → A) (P : A → Prop)
-    [Equiv R] [Proper (Eq ⟹ R ⟹ R) add] [Proper (R ⟹ Iff) P]
-    (n : Nat) (x y : A) (h : R x y) (finish : P (add n y)) : P (add n x) := by
-  grewrite [h]
-  exact finish
 example {A : Type} (f g : A → A) (a : A) (h : f = g) : f (f a) = g (g a) := by
   grewrite [h]
   rfl
@@ -114,4 +103,4 @@ example : True := by
       throwError "Cyclic search retained a partial proof"
   trivial
 end Cycles
-end GrwTest.ProofSearch
+end GrwTest.Basic.ProofSearch

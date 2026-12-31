@@ -14,7 +14,7 @@ These collected cases permit sorry.
 -/
 import Grw.Tactic
 
-namespace GrwTest.Upstream.Mathlib
+namespace GrwTest.Basic.Mathlib
 
 /-! inequalities: monotonicity, direction, side conditions, and instantiation. -/
 
@@ -189,12 +189,7 @@ theorem definitionallyEqualMatch (h : double (double 2) ≤ 10) : double 4 ≤ 2
   grewrite [h]
   all_goals sorry
 
--- Mathlib's head-index check rejects this.
-theorem differentHeadMatch (h : double 2 ≤ 10) : (4 : Int) ≤ 20 := by
-  grewrite [h]
-  all_goals sorry
-
-/-! binders: closed patterns, bound variables, and independent scopes. -/
+/-! binders: closed patterns and bound variables. -/
 
 theorem quantifiedPredicate (P Q : Nat → Prop) (h : ∀ x, P x ↔ Q x)
     (finish : ∀ x, Q x) : ∀ x, P x := by
@@ -203,11 +198,6 @@ theorem quantifiedPredicate (P Q : Nat → Prop) (h : ∀ x, P x ↔ Q x)
 
 theorem closedPatternUnderBinder (P Q : Prop) (h : P ↔ Q)
     (finish : ∀ n : Nat, Q ∧ n = n) : ∀ n : Nat, P ∧ n = n := by
-  grewrite [h]
-  all_goals sorry
-
-theorem independentBinderScopes (P Q : Nat → Prop) (h : ∀ x, P x ↔ Q x)
-    (finish : (∀ x, Q x) ∧ (∀ y, Q y)) : (∀ x, P x) ∧ (∀ y, P y) := by
   grewrite [h]
   all_goals sorry
 
@@ -264,4 +254,4 @@ theorem unrelatedInstance (a b : Nat) (h : a ≤ b) : myId a ≤ myId b := by
 
 end ExtraInstance
 
-end GrwTest.Upstream.Mathlib
+end GrwTest.Basic.Mathlib

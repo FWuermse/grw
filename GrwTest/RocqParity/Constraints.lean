@@ -6,6 +6,8 @@
 
 import Grw.Tactic
 
+namespace GrwTest.RocqParity.Constraints
+
 section Examples
 
 /-
@@ -510,3 +512,5 @@ example (h: f = g) : f a (f a (f a (f a True c) c) c ∧ True) c := by
   sorry
 
 end Examples
+
+end GrwTest.RocqParity.Constraints

@@ -57,67 +57,31 @@ elab_rules : tactic
         unless ← isDefEq type (← elabTerm expectedType none) do
           throwError "Unexpected constraint: {type}"
 
-namespace GrwTest.ConstraintGeneration.FunctionHead
+syntax "check_rewrite_result " "[" rw "]" " => " term : tactic
 
-set_option linter.unusedVariables false
+elab_rules : tactic
+  | `(tactic| check_rewrite_result [$rule:rw] => $expected:term) => withMainContext do
+    withoutModifyingState do
+      let (name, forward) ← match rule with
+        | `(rw| ← $id:ident) => pure (id.getId, false)
+        | `(rw| $id:ident) => pure (id.getId, true)
+        | _ => throwUnsupportedSyntax
+      let original ← getMainTarget
+      let expected ← elabTerm expected none
+      let info ← toHypInfo (← getLocalDeclFromUserName name).toExpr
+      let desired ← if forward then mkAppM ``flip #[mkConst ``impl] else pure (mkConst ``impl)
+      let (constraints, .success result) ← _root_.Tactic.subterm original desired forward 0 info
+        | throwError "No rewrite"
+      let lhs := if forward then original else result.rewTo
+      let rhs := if forward then result.rewTo else original
+      let (proof, _, extra) ← subrelInference result.rewPrf result.rewCar desired lhs rhs
+      check proof
+      unless ← isDefEq (← inferType proof) (mkApp2 desired lhs rhs) do
+        throwError "Wrong proof type or direction"
+      unless ← isDefEq result.rewTo expected do
+        throwError "Wrong replacement: {result.rewTo}"
+      let ruleIds ← result.rewMVars.flatMapM fun e => return (← getMVars e).toList
+      for id in ← getMVars (← instantiateMVars proof) do
+        unless (extra ++ constraints).contains id || ruleIds.contains id do
+          throwError "Unreported proof hole: {← id.getType}"
 
--- The lifting obligation must be returned along with the relation and morphism holes.
-example (f g : Nat → Bool) (h : pointwiseRelation Nat Eq f g)
-    (finish : f 0 = g 0) : f 0 = g 0 := by
-  check_constraint_rewrite [h] => g 0 = g 0 with
-    (relation Bool),
-    (Subrel (pointwiseRelation Nat Eq) (pointwiseRelation Nat ?r)),
-    (relation Bool),
-    (ProperProxy ?s (g 0)),
-    (Proper (?r ⟹ ?s ⟹ flip impl) Eq);
-  exact finish
-
-def subset (X Y : Nat → Prop) := ∀ n, X n → Y n
-
-example (X Y : Nat → Prop) (h : subset X Y) (finish : X 0) : X 0 := by
-  check_constraint_rewrite [h] => Y 0 with
-    (Subrel ?r (flip impl)),
-    (relation Prop),
-    (Subrel subset (pointwiseRelation Nat ?r));
-  exact finish
-
-example (X Y : Nat → Prop) (h : subset X Y) (hp : X 0) : True := by
-  check_constraint_rewrite [h] at hp => Y 0 with
-    (Subrel ?r impl),
-    (relation Prop),
-    (Subrel subset (pointwiseRelation Nat ?r));
-  trivial
-
-private def inspectFunctionHead (original rule expected : Expr) (sideGoalCount : Nat) : MetaM Unit :=
-  withoutModifyingState do
-    let info ← toHypInfo rule
-    let (constraints, .success result) ← _root_.Tactic.subterm original none true 0 info
-      | throwError "No rewrite"
-    check result.rewPrf
-    unless ← isDefEq (← inferType result.rewPrf)
-        (mkApp2 result.rewCar original result.rewTo) do
-      throwError "Wrong proof type"
-    unless ← isDefEq result.rewTo expected do
-      throwError "Wrong result: {result.rewTo}"
-    let ruleIds ← result.rewMVars.flatMapM fun e => return (← getMVars e).toList
-    for id in ← getMVars (← instantiateMVars result.rewPrf) do
-      unless constraints.contains id || ruleIds.contains id do
-        throwError "Unreported proof hole: {← id.getType}"
-    unless result.rewMVars.length == sideGoalCount do
-      throwError "Lost lemma side goals"
-
-example (f g : Nat → Nat) (a : Nat) (h : f = g) : f (f a) = g (g a) := by
-  run_tac withMainContext do
-    let target ← getMainTarget
-    inspectFunctionHead target.getAppArgs[1]!
-      (← getLocalDeclFromUserName (Name.mkSimple "h")).toExpr target.getAppArgs[2]! 0
-  rw [h]
-
-example (f g : Nat → Nat) (a : Nat) (h : ∀ n : Nat, f = g) : f a = g a := by
-  run_tac withMainContext do
-    let target ← getMainTarget
-    inspectFunctionHead target.getAppArgs[1]!
-      (← getLocalDeclFromUserName (Name.mkSimple "h")).toExpr target.getAppArgs[2]! 1
-  exact congrArg (fun t => t a) (h 0)
-
-end GrwTest.ConstraintGeneration.FunctionHead

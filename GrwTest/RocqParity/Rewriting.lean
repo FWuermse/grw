@@ -11,7 +11,7 @@ These collected cases permit sorry.
 -/
 import Grw.Tactic
 
-namespace GrwTest.Upstream.Rocq
+namespace GrwTest.RocqParity.Rewriting
 
 /-! `setoid_test.v`: test_rewrite, delta conversion, and rewriting under binders. -/
 
@@ -209,4 +209,4 @@ theorem repeatedMatchBranches {A : Type u} (r : relation A) (a b : A) (h : r a b
   grewrite [h]
   all_goals sorry
 
-end GrwTest.Upstream.Rocq
+end GrwTest.RocqParity.Rewriting

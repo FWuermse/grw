@@ -866,15 +866,8 @@ theorem Iff_impl : Proper (r ⟹ Iff) a → Proper (r ⟹ flip impl) a := by
   apply (p.proper x y rxy).mpr ay
 
 @[grw]
-theorem trans_morphism : Transitive r → Proper (r ⟶ r ⟹ impl) r := by
-  intro ht
-  apply Proper.mk
-  intro a b iab c d r r'
-  rw [relation.inverse] at iab
-  apply ht.trans
-  apply iab
-  apply ht.trans <;>
-  assumption
+theorem trans_morphism : Transitive r → Proper (r ⟶ r ⟹ impl) r :=
+  trans_contra_co_morphism
 
 @[grw]
 def forall_relation {α: Sort u} {P: α → Sort v}
@@ -899,13 +892,8 @@ theorem flip_forall {α : Sort u} {P : α → Sort v}
     fun hgf a => ((h a).normalizes (f a) (g a)).mpr (hgf a)⟩
 
 @[grw]
-theorem respectful_subrelation : Subrel r₂ r₁ → Subrel s₁ s₂ → Subrel (r₁ ⟹ s₁) (r₂ ⟹ s₂) := by
-  intro rs ss
-  apply Subrel.mk
-  intro f f' p x y rxy
-  apply ss.subrelation
-  apply p
-  exact rs.subrelation rxy
+theorem respectful_subrelation : Subrel r₂ r₁ → Subrel s₁ s₂ → Subrel (r₁ ⟹ s₁) (r₂ ⟹ s₂) :=
+  subrelation_respectful
 
 @[grw]
 theorem proper_pointwise : Proper (Subrel ⟹ Subrel) (@pointwiseRelation α β) := by
@@ -917,26 +905,12 @@ theorem proper_pointwise : Proper (Subrel ⟹ Subrel) (@pointwiseRelation α β)
   apply hfg
 
 @[grw]
-theorem subrelation_pointwise α : @Subrel β r r' → Subrel (pointwiseRelation α r) (pointwiseRelation α r') := by
-  intro sub
-  apply Subrel.mk
-  intro f g pr a
-  apply sub.subrelation
-  apply pr
+theorem subrelation_pointwise α : @Subrel β r r' → Subrel (pointwiseRelation α r) (pointwiseRelation α r') :=
+  pointwise_subrelation α
 
 @[grw]
-theorem proper (α : Sort u) : Proper (relation_equivalence ⟹ Eq ⟹ Iff) (@Proper α) := by
-  apply Proper.mk
-  intro r r' hreq a b heq
-  apply Iff.intro
-  . intro hprp
-    apply Proper.mk
-    rw [← heq, ← hreq]
-    apply hprp.proper
-  . intro hprp
-    apply Proper.mk
-    rw [hreq, heq]
-    apply hprp.proper
+theorem proper (α : Sort u) : Proper (relation_equivalence ⟹ Eq ⟹ Iff) (@Proper α) :=
+  proper_proper
 
 
 
@@ -982,12 +956,8 @@ theorem subrelation_Eq_respectful_Eq_Eq {α β: Sort u} : Subrel Eq (@Eq α ⟹ 
 
 @[grw]
 theorem proper_pointwise_relation {α β: Sort u}:
-    Proper (Subrel ⟹ Subrel) (@pointwiseRelation α β) where
-  proper _ _ h := by
-    constructor
-    intro f g hp a
-    apply h.subrelation
-    apply hp
+    Proper (Subrel ⟹ Subrel) (@pointwiseRelation α β) :=
+  proper_pointwise
 
 @[grw]
 theorem equiv_of_Eq : Equiv (@Eq α) where
@@ -1069,27 +1039,16 @@ theorem PER_proper_Iff {r : relation α} : PER r → Proper (Eq ⟹ r ⟹ Iff) r
   assumption
 
 @[grw]
-theorem proper_flip : Proper (Rα ⟹ Rβ ⟹ Rγ) f → Proper (Rβ ⟹ Rα ⟹ Rγ) (flip f) := by
-  intro pa
-  constructor
-  rw [respectful]
-  intro _ _ h_b
-  rw [respectful]
-  intro _ _ h_a
-  apply pa.proper _ _ h_a _ _ h_b
+theorem proper_flip : Proper (Rα ⟹ Rβ ⟹ Rγ) f → Proper (Rβ ⟹ Rα ⟹ Rγ) (flip f) :=
+  flip_proper
 
 @[grw]
-theorem subrel_Eq : Reflexive R → Subrel Eq R := by
-  intro r
-  constructor
-  rw [Subrelation]
-  intro _ _ h
-  rw [h]
-  apply r.rfl
+theorem subrel_Eq : Reflexive R → Subrel Eq R :=
+  eq_subrelation
 
 @[grw]
 theorem proper_Not_Iff : Proper (Iff ⟹ Iff) Not :=
-  ⟨fun _ _ h => by simp [h]⟩
+  not_Iff_morphism
 
 initialize
   Lean.registerTraceClass `Meta.Tactic.grewrite

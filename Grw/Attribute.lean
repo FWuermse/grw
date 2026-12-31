@@ -20,14 +20,10 @@ structure Hint where
   keys : Array DiscrTree.Key
   deriving Inhabited
 
-initialize dbEx : ScopedEnvExtension Hint Hint (DiscrTree (Name × Nat)) ←
-  registerScopedEnvExtension {
-    mkInitial := return {},
-    ofOLeanEntry := fun dt n => do
-      pure n
-    toOLeanEntry := id
+initialize dbEx : SimpleScopedEnvExtension Hint (DiscrTree (Name × Nat)) ←
+  registerSimpleScopedEnvExtension {
+    initial := {},
     addEntry := fun dt n => dt.insertCore n.keys (n.name, n.prio),
-    finalizeImport := id,
   }
 
 private def convertTheoremToHint (name : Name) (prio : Nat) : MetaM Hint := do
