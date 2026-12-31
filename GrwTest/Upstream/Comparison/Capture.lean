@@ -10,6 +10,7 @@ import Batteries.Tactic.OpenPrivate
 /-! Test-only capture of constraints before `grewrite` starts proof search. -/
 
 open Lean Meta Elab Tactic
+open Lean.Parser.Tactic (rwRule)
 open private toHypInfo subrelInference from Grw.Tactic
 
 namespace GrwTest.Upstream.Comparison
@@ -95,10 +96,12 @@ elab_rules : tactic
         catch ex =>
           emit (base ++ [("status", toJson "generation_error"),
             ("error", toJson (← ex.toMessageData.toString))])
+        let term := mkIdent name
+        let rule ← if forward then `(rwRule| $term:ident) else `(rwRule| ← $term:ident)
         let singleton := #[rule]
         let stx ← match location with
-          | none => `(rewrite| grewrite [$singleton:rw,*])
-          | some id => `(rewrite| grewrite [$singleton:rw,*] at $id)
+          | none => `(rewrite| grewrite [$singleton:rwRule,*])
+          | some id => `(rewrite| grewrite [$singleton:rwRule,*] at $id:ident)
         _root_.Tactic.algorithm stx
 
 end GrwTest.Upstream.Comparison

@@ -26,6 +26,7 @@ open Lean
 open Lean.Meta
 open Lean.Elab.Tactic
 open Lean.Elab.Term
+open Lean.Parser.Tactic (location rwRule rwRuleSeq)
 open Attribute
 
 namespace Tactic
@@ -406,25 +407,22 @@ partial def subterm (t : Expr) (desiredRel : Option Expr) (l2r : Bool) (depth : 
   | _ => return ([], .id)
 
 declare_syntax_cat rw
+-- Identifier-only syntax retained for the existing test capture helpers.
 syntax ("←")? ident : rw
 
 declare_syntax_cat rewrite
-syntax "grewrite" "[" rw,+ "]" ("at" ident)? : rewrite
+syntax "grewrite" rwRuleSeq (location)? : rewrite
 
-/-- Elaborate the rule list in source order. Each step subsequently refreshes
-local declarations in the current main-goal context. -/
-private def elabRules (ps : Array (TSyntax `rw)) :
-    TacticM (List (Expr × Name × Bool × TSyntax `rw)) := do
-  let lctx ← getLCtx
-  ps.toList.mapM fun (p : TSyntax `rw) => do
-    let (name, l2r) ← match p with
-      | `(rw|← $i:ident) => pure (i.getId, false)
-      | `(rw|$i:ident) => pure (i.getId, true)
-      | s => throwError m!"syntax {s} is invalid."
-    let expr ← match lctx.findFromUserName? name with
-      | some ld => pure ld.toExpr
-      | none => mkConstWithFreshMVarLevels name
-    return (expr, name, l2r, p)
+/-- Turn fresh elaboration holes into lemma parameters, preserving existing
+goal holes. The existing occurrence matcher then instantiates them normally. -/
+private def elabRule (term : Syntax) : TacticM Expr := do
+  let rule ← withNewMCtxDepth <| monadMap (m := TermElabM)
+      Lean.Elab.Term.withoutModifyingElabMetaStateWithInfo do
+    let expr ← withoutRecover <| Lean.Elab.Term.withSynthesize (postpone := .partial) <|
+      elabTermForApply term
+    abstractMVars expr
+  let levels ← rule.paramNames.mapM fun _ => mkFreshLevelMVar
+  return rule.expr.instantiateLevelParamsArray rule.paramNames levels
 
 /-- Generate the same directed constraints for rewriting and assertion. -/
 private def rewriteTarget (t : Expr) (ρ : HypInfo) (location : Option LocalDecl)
@@ -440,48 +438,56 @@ private def rewriteTarget (t : Expr) (ρ : HypInfo) (location : Option LocalDecl
 
 def algorithm (ps : TSyntax `rewrite) : TacticM Unit := withMainContext do
   withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"algorithm") do
-  let (ps, id) ← match ps with
-  | `(rewrite| grewrite [$ps:rw,*] at $id:ident) => pure (ps, .some id.getId)
-  | `(rewrite| grewrite [$ps:rw,*]) => pure (ps, Option.none)
+  let (rules, loc) ← match ps with
+  | `(rewrite| grewrite $rules:rwRuleSeq $[$loc:location]?) =>
+    pure (rules, (loc.map fun loc => expandLocation loc).getD (.targets #[] true))
   | _ => throwError "Unsupported syntax"
-  let args ← elabRules ps.getElems
-  for (expr, name, l2r, stx) in args do withMainContext do
-    let expr ← if expr.isFVar then pure (← getLocalDeclFromUserName name).toExpr else pure expr
-    let location ← id.mapM fun name => do pure (← getLocalDeclFromUserName name)
-    let goal ← getMainGoal
-    let goalType ← match location with
-    | none => do goal.getType
-    | some l => do inferType l.toExpr
-    let introducedFrom := (← getMCtx).mvarCounter
-    let ρ ← toHypInfo expr
-    let (Ψ, res) ← rewriteTarget goalType ρ location l2r
-    match res with
-    | .id => logWarningAt stx m!"Nothing to rewrite for {name}."
-    | .success ⟨_, _, _, p, _subgoals⟩ =>
-      withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"constraints") do
-        trace[Meta.Tactic.grewrite]m!"{← Ψ.mapM (·.getType)}"
-      withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"proof") do
-        trace[Meta.Tactic.grewrite]m!"{p}"
-      search Ψ p ρ.rel location introducedFrom
+  -- Lean's rule and location traversal retain source order. Terms are elaborated
+  -- in each current goal context, including after replacing a local hypothesis.
+  withRWRulesSeq ps.raw[0] rules fun symm term => do
+    let l2r := !symm
+    let atLocation (location : Option LocalDecl) : TacticM Unit := withMainContext do
+      let introducedFrom := (← getMCtx).mvarCounter
+      let expr ← elabRule term
+      let goal ← getMainGoal
+      let goalType ← match location with
+      | none => do goal.getType
+      | some l => do inferType l.toExpr
+      let ρ ← toHypInfo expr
+      let (Ψ, res) ← rewriteTarget goalType ρ location l2r
+      match res with
+      | .id =>
+        if loc matches .wildcard then failure
+        else logWarningAt term m!"Nothing to rewrite for {term}."
+      | .success ⟨_, _, _, p, _subgoals⟩ =>
+        withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"constraints") do
+          trace[Meta.Tactic.grewrite]m!"{← Ψ.mapM (·.getType)}"
+        withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"proof") do
+          trace[Meta.Tactic.grewrite]m!"{p}"
+        search Ψ p ρ.rel location introducedFrom
+    withLocation loc
+      (fun id => withMainContext do atLocation (some (← id.getDecl)))
+      (atLocation none)
+      (throwTacticEx `grewrite · "did not find an occurrence at any selected location")
 
 elab rw:rewrite : tactic =>
   algorithm rw
 
 declare_syntax_cat grw_assert
-syntax "assert_constraints" "[" rw,+ "]" ("at" ident)? : grw_assert
+syntax "assert_constraints" rwRuleSeq ("at" ident)? : grw_assert
 
 /-
 This function just mimics the rewrite algorithm and compares the output of the constraint generation algorithm with the provided constraints `ts`.
 -/
 private def assertConstraints (ps : TSyntax `grw_assert) (ts : Syntax.TSepArray `term ",") : TacticM Unit := withMainContext do
   withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"algorithm") do
-  let (ps, id) ← match ps with
-  | `(grw_assert| assert_constraints [$ps:rw,*] at $id:ident) => pure (ps, .some id.getId)
-  | `(grw_assert| assert_constraints [$ps:rw,*]) => pure (ps, Option.none)
+  let (rules, id) ← match ps with
+  | `(grw_assert| assert_constraints $rules:rwRuleSeq at $id:ident) => pure (rules, .some id.getId)
+  | `(grw_assert| assert_constraints $rules:rwRuleSeq) => pure (rules, Option.none)
   | _ => throwError "Unsupported syntax"
-  let args ← elabRules ps.getElems
-  for (expr, name, l2r, stx) in args do withMainContext do
-    let expr ← if expr.isFVar then pure (← getLocalDeclFromUserName name).toExpr else pure expr
+  withRWRulesSeq ps.raw[0] rules fun symm term => withMainContext do
+    let l2r := !symm
+    let expr ← elabRule term
     let location ← id.mapM fun name => do pure (← getLocalDeclFromUserName name)
     let goal ← getMainGoal
     let goalType ← match location with
@@ -490,7 +496,7 @@ private def assertConstraints (ps : TSyntax `grw_assert) (ts : Syntax.TSepArray 
     let ρ ← toHypInfo expr
     let (Ψ, res) ← rewriteTarget goalType ρ location l2r
     match res with
-    | .id => logWarningAt stx m!"Nothing to rewrite for {name}."
+    | .id => logWarningAt term m!"Nothing to rewrite for {term}."
     | .success ⟨_, _, _, p, _subgoals⟩ =>
       let ts ← ts.getElems.mapM (fun t => do Elab.Tactic.elabTerm t.raw none)
       let Ψ ← Ψ.mapM (fun e => do e.getType)
