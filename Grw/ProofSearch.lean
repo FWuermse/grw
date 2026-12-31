@@ -144,24 +144,31 @@ def dfs (goals : List MVarId) (hintDB : DiscrTree (Name × Nat)) (proofRel : Exp
   let definitions ← [``respectful, ``pointwiseRelation, ``forall_relation, ``impl, ``all,
     ``flip, ``Subrelation].foldlM SimpTheorems.addDeclToUnfold {}
   let sc := sc.setSimpTheorems (sc.simpTheorems.push definitions)
-  -- Rocq can retry stuck constraints after their shared relation is determined.
-  -- Lean exposes those relation holes explicitly, so resolve them first.
-  let (relations, constraints) ← goals.partitionM fun goal => do
+  -- Morphisms.v tries equality first for ProperProxy.
+  let (proxies, remaining) ← goals.partitionM fun goal => do
+    pure ((← goal.getType).getAppFn.isConstOf ``ProperProxy)
+  let (relations, constraints) ← remaining.partitionM fun goal => do
     forallTelescopeReducing (← goal.getType) fun xs body =>
       pure (xs.size ≥ 2 && body == .sort 0)
   let next (goal : MVarId) : MetaM (Meta.Iterator (List MVarId)) := goal.withContext do
     let goalType ← instantiateMVars (← goal.getType)
-    let hints ← hintDB.getMatch goalType
-    let hints := hints.insertionSort fun (_, p₁) (_, p₂) => p₁ > p₂
+    let hints ← hintDB.getUnify goalType
+    -- Overloaded operations and their concrete definitions can have different
+    -- index keys.
+    let (aliases, _) ← hintDB.getMatchLiberal goalType
+    let hints := (hints.toList ++ aliases.toList).eraseDups.toArray
+    let hints := hints.insertionSort fun (n₁, p₁) (n₂, p₂) =>
+      p₁ > p₂ || (p₁ == p₂ && n₁ == ``eq_proper_proxy && n₂ != ``eq_proper_proxy)
     let applyHint (name : Name) : MetaM (List MVarId) := do
       let .ok subgoals ← tryHyp goal (← mkConstWithFreshMVarLevels name) | failure
-      pure subgoals
+      -- Discharge supplied premises and, as in core solve_by_elim, known instances.
+      subgoals.filterM fun subgoal =>
+        try subgoal.assumption; pure false catch _ =>
+          try subgoal.inferInstance; pure false catch _ => pure true
     let hintTactics := hints.toList.map fun (name, _) => applyHint name
     let locals ← getLocalHyps
     let localTactics := locals.toList.map fun hyp => goal.apply hyp
-    let mut alternatives := [
-      do goal.assumption; pure [],
-      do (← goal.constructor { newGoals := .all }).forM MVarId.assumption; pure []]
+    let mut alternatives := [do goal.assumption; pure []]
     if ← relCmp goalType (← inferType proofRel) then
       alternatives := alternatives ++ [goal.apply proofRel]
     if ← relCmp goalType goalType then
@@ -171,6 +178,8 @@ def dfs (goals : List MVarId) (hintDB : DiscrTree (Name × Nat)) (proofRel : Exp
       let subgoals ← action
       unless subgoals.isEmpty do failure
       pure []
+    alternatives := alternatives ++ [
+      do (← goal.constructor { newGoals := .all }).forM MVarId.assumption; pure []]
     -- Rocq tries partial application and subrelation before generic normalization.
     if goalType.getAppFn.isConstOf ``Proper then
       let fn := goalType.getAppArgs.back!
@@ -198,7 +207,7 @@ def dfs (goals : List MVarId) (hintDB : DiscrTree (Name × Nat)) (proofRel : Exp
     (withCurrHeartbeats <| withTheReader Core.Context
       (fun ctx => { ctx with maxHeartbeats }) <| observing? do
         Lean.Meta.Tactic.Backtrack.backtrack { maxDepth := synthInstance.maxSize.get options }
-          `Meta.Tactic.grewrite next (relations ++ constraints))
+          `Meta.Tactic.grewrite next (proxies ++ relations ++ constraints))
     (fun _ => do saved.restore; pure none)
     | return goals
   return result

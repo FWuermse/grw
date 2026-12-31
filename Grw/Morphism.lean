@@ -27,7 +27,7 @@ class ProperProxy {α : Sort u} (r : relation α) (m : α) where
   proxy : r m m
 
 @[grw]
-theorem ProperProxy_intro : (h : r m m) → Proper r m := (⟨·⟩)
+theorem ProperProxy_intro : (h : r m m) → ProperProxy r m := (⟨·⟩)
 
 class ReflexiveProxy {α : Sort u} (r : relation α) where
   reflexive_proxy : ∀ x, r x x
@@ -36,7 +36,12 @@ class ReflexiveProxy {α : Sort u} (r : relation α) where
 theorem ReflexiveProxy_intro : (h : ∀ x, r x x) → ReflexiveProxy r := (⟨·⟩)
 
 @[grw]
-theorem eq_proper_proxy (x : α) : ReflexiveProxy r → ProperProxy (@Eq α) x := fun _ => ⟨rfl⟩
+theorem eq_proper_proxy (x : α) : ProperProxy (@Eq α) x := ⟨rfl⟩
+
+/-- Rocq's reflexive_proper uses ReflexiveProxy, including locally supplied proxies. -/
+@[grw]
+theorem reflexive_proxy_proper {α : Sort u} {r : relation α} (x : α)
+    (h : ReflexiveProxy r) : Proper r x := ⟨h.reflexive_proxy x⟩
 
 /--
 Every reflexive relation gives rise to a morphism. If the relation is not determined (is an mvar), then we restrict the solutions to predefined ones (equality, or iff on Prop), using ground instances. If the relation is determined then `ReflexiveProxy` calls back to `Reflexive`.
@@ -162,6 +167,7 @@ Pointwise reflexive
 TODO: keep the tactics in mind
 -/
 
+@[grw 10%]
 theorem eq_rewrite_relation {α} : RewriteRelation (@Eq α) := ⟨⟩
 
 @[grw]
@@ -204,6 +210,7 @@ theorem subrelation_respectful : @Subrel α rα' rα → @Subrel β rβ rβ' →
 /-
  And of course it is reflexive.
 -/
+@[grw 25%]
 theorem subrelation_refl r : @Subrel α r r := by
   constructor
   intro _ _
@@ -329,6 +336,7 @@ theorem trans_sym_co_inv_impl_morphism {x : α} : @PER α r → Proper (r ⟹ fl
   intro y z ryz rxz
   exact pe.trans x z y rxz (pe.symm y z ryz)
 
+@[grw 25%]
 theorem trans_sym_contra_impl_morphism {x : α} : @PER α r → Proper (r ⟶ impl) (r x) := by
   intro pe
   constructor
@@ -345,6 +353,15 @@ theorem per_partial_app_morphism {x : α} : @PER α r → Proper (r ⟹ Iff) (r 
   exact pe.trans x y z rxy ryz
   intro rxz
   exact pe.trans x z y rxz (pe.symm y z ryz)
+
+/-- Morphisms.v: trans_co_eq_inv_impl_morphism, with an unchanged right endpoint. -/
+@[grw]
+theorem trans_co_eq_inv_impl_morphism {α : Sort u} {r : relation α}
+    (h : Transitive r) : Proper (r ⟹ Eq ⟹ flip impl) r := by
+  constructor
+  intro x x' hx y y' hy hxy
+  cases hy
+  exact h.trans x x' y hx hxy
 
 /--
 Every Transitive relation induces a morphism by "pushing" an `r x y` on the left of an `r x z` proof to get an `r y z` goal.
@@ -473,6 +490,48 @@ theorem proper_eq : Proper (@Eq α) x := by
   constructor
   rfl
 
+/- Equality morphisms cover Rocq's PeanoNat/BinInt *_wd registrations
+without repeating the same congruence proof for every primitive operation. -/
+@[grw]
+theorem eq_morphism {α : Sort u} {β : Sort v} (f : α → β) : Proper (Eq ⟹ Eq) f :=
+  ⟨fun _ _ h => congrArg f h⟩
+
+@[grw]
+theorem eq_morphism₂ {α : Sort u} {β : Sort v} {γ : Sort w} (f : α → β → γ) :
+    Proper (Eq ⟹ Eq ⟹ Eq) f := by
+  constructor
+  intro x x' hx y y' hy
+  cases hx; cases hy; rfl
+
+@[grw]
+theorem eq_predicate_morphism {α : Sort u} (P : α → Prop) : Proper (Eq ⟹ Iff) P :=
+  ⟨fun _ _ h => h ▸ Iff.rfl⟩
+
+@[grw]
+theorem eq_predicate_morphism₂ {α : Sort u} {β : Sort v} (P : α → β → Prop) :
+    Proper (Eq ⟹ Eq ⟹ Iff) P := by
+  constructor
+  intro x x' hx y y' hy
+  cases hx; cases hy; exact Iff.rfl
+
+@[grw 50%]
+theorem eq_predicate_impl {α : Sort u} (P : α → Prop) : Proper (Eq ⟹ impl) P :=
+  ⟨fun x y h => ((eq_predicate_morphism P).proper x y h).mp⟩
+
+@[grw 50%]
+theorem eq_predicate_flip_impl {α : Sort u} (P : α → Prop) : Proper (Eq ⟹ flip impl) P :=
+  ⟨fun x y h => ((eq_predicate_morphism P).proper x y h).mpr⟩
+
+@[grw 50%]
+theorem eq_predicate_impl₂ {α : Sort u} {β : Sort v} (P : α → β → Prop) :
+    Proper (Eq ⟹ Eq ⟹ impl) P :=
+  ⟨fun x x' hx y y' hy => ((eq_predicate_morphism₂ P).proper x x' hx y y' hy).mp⟩
+
+@[grw 50%]
+theorem eq_predicate_flip_impl₂ {α : Sort u} {β : Sort v} (P : α → β → Prop) :
+    Proper (Eq ⟹ Eq ⟹ flip impl) P :=
+  ⟨fun x x' hx y y' hy => ((eq_predicate_morphism₂ P).proper x x' hx y y' hy).mpr⟩
+
 @[grw]
 theorem proper_proper {α : Sort u} : Proper (relation_equivalence ⟹ Eq ⟹ Iff) (@Proper α) := by
   constructor
@@ -513,7 +572,7 @@ theorem flip_atom (r : relation α) : Normalizes r (flip (flip r)) := by
   simp
 
 @[grw]
-theorem flip_arrow {α : Sort u} {β : Sort u} {r r''' : relation α} {r' r'' : relation β} : @Normalizes α r (flip r''') → @Normalizes β r' (flip r'') → @Normalizes (α → β) (r ⟹ r') (flip (r''' ⟹ r'')) := by
+theorem flip_arrow {α : Sort u} {β : Sort v} {r r''' : relation α} {r' r'' : relation β} : @Normalizes α r (flip r''') → @Normalizes β r' (flip r'') → @Normalizes (α → β) (r ⟹ r') (flip (r''' ⟹ r'')) := by
   intro n1 n2
   constructor
   unfold relation_equivalence respectful flip at *
@@ -821,6 +880,23 @@ theorem trans_morphism : Transitive r → Proper (r ⟶ r ⟹ impl) r := by
 def forall_relation {α: Sort u} {P: α → Sort v}
     (sig: forall a, relation (P a)): relation (forall x, P x) :=
   fun f g => forall a, sig a (f a) (g a)
+
+/-- Morphisms.v: forall_subrelation, for relations in the same dependent fiber. -/
+@[grw 25%]
+theorem forall_subrelation {α : Sort u} {P : α → Sort v}
+    {R S : ∀ a, relation (P a)} (h : ∀ a, Subrel (R a) (S a)) :
+    Subrel (forall_relation R) (forall_relation S) :=
+  ⟨fun hfg a => (h a).subrelation (hfg a)⟩
+
+/-- Morphisms.v: flip_forall, the dependent counterpart of flip_arrow. -/
+@[grw]
+theorem flip_forall {α : Sort u} {P : α → Sort v}
+    (R S : ∀ a, relation (P a)) (h : ∀ a, Normalizes (R a) (flip (S a))) :
+    Normalizes (forall_relation R) (flip (forall_relation S)) := by
+  constructor
+  intro f g
+  exact ⟨fun hfg a => ((h a).normalizes (f a) (g a)).mp (hfg a),
+    fun hgf a => ((h a).normalizes (f a) (g a)).mpr (hgf a)⟩
 
 @[grw]
 theorem respectful_subrelation : Subrel r₂ r₁ → Subrel s₁ s₂ → Subrel (r₁ ⟹ s₁) (r₂ ⟹ s₂) := by

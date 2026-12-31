@@ -8,5 +8,6 @@ import GrwTest.ConstraintGeneration.CoqConstraintComparison
 import GrwTest.ConstraintGeneration.FunctionHead
 import GrwTest.ConstraintGeneration.RocqParity
 import GrwTest.ProofSearch
+import GrwTest.MorphismRegistrations
 import GrwTest.TestsGrewrite
 import GrwTest.SetEq

@@ -125,7 +125,6 @@ Proper (Rα ==> flip impl) (Rα x)
 example (h: Rα a a') (finish: Rα x a') : Rα x a := by
   grewrite [h]
   exact finish
-  sorry
 
 -- Nested function call ✓
 /- Coq constraints:
