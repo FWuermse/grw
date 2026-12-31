@@ -76,8 +76,7 @@ private def toHypInfo (term : Expr) : MetaM HypInfo := do
 
 
 /--
-`id` is when we don't rewrite because no subterm can't be unified (ATOM or binary APP).
-`success` successful subterm rewrite.
+`id` means no original occurrence matched.
 -/
 inductive RewriteResult where
   | id
@@ -419,54 +418,58 @@ syntax ("←")? ident : rw
 declare_syntax_cat rewrite
 syntax "grewrite" "[" rw,+ "]" ("at" ident)? : rewrite
 
+/-- Elaborate the rule list in source order. Each step subsequently refreshes
+local declarations in the current main-goal context. -/
+private def elabRules (ps : Array (TSyntax `rw)) :
+    TacticM (List (Expr × Name × Bool × TSyntax `rw)) := do
+  let lctx ← getLCtx
+  ps.toList.mapM fun (p : TSyntax `rw) => do
+    let (name, l2r) ← match p with
+      | `(rw|← $i:ident) => pure (i.getId, false)
+      | `(rw|$i:ident) => pure (i.getId, true)
+      | s => throwError m!"syntax {s} is invalid."
+    let expr ← match lctx.findFromUserName? name with
+      | some ld => pure ld.toExpr
+      | none => mkConstWithFreshMVarLevels name
+    return (expr, name, l2r, p)
+
+/-- Generate the same directed constraints for rewriting and assertion. -/
+private def rewriteTarget (t : Expr) (ρ : HypInfo) (location : Option LocalDecl)
+    (l2r : Bool) : MetaM (List MVarId × RewriteResult) := do
+  let desired ← if location.isNone == l2r then
+      mkAppM ``flip #[mkConst ``impl]
+    else pure (Lean.mkConst ``impl)
+  let (Ψ, .success result) ← subterm t desired l2r 0 ρ | return ([], .id)
+  let lhs := if l2r then result.rewFrom else result.rewTo
+  let rhs := if l2r then result.rewTo else result.rewFrom
+  let (p, _, Ψ') ← subrelInference result.rewPrf result.rewCar desired lhs rhs
+  return (Ψ' ++ Ψ, .success { result with rewCar := desired, rewPrf := p })
+
 def algorithm (ps : TSyntax `rewrite) : TacticM Unit := withMainContext do
   withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"algorithm") do
   let (ps, id) ← match ps with
   | `(rewrite| grewrite [$ps:rw,*] at $id:ident) => pure (ps, .some id.getId)
   | `(rewrite| grewrite [$ps:rw,*]) => pure (ps, Option.none)
   | _ => throwError "Unsupported syntax"
-  let lctx ← getLCtx
-  -- Confirm all passed lemmas are in the local context
-  let mut args : List (Expr × Name × Bool × TSyntax `rw) := []
-  let mut location : Option LocalDecl := none
-  for ps' in lctx do
-    if let .some id := id then
-      if ps'.userName == id then
-      location := ps'
-  for p in ps.getElems do
-    let (id, l2r) ← match p with
-    | `(rw|← $i:ident) => do pure (i.getId, false)
-    | `(rw|$i:ident) => do pure (i.getId, true)
-    | s => throwError m!"syntax {s} is invalid."
-    let ld := lctx.findDecl? fun ld => if ld.userName == id then .some ld else Option.none
-    if let .some ld := ld then
-      args := args.insert (ld.toExpr, ld.userName, l2r, p)
-    else
-      let expr ← mkConstWithFreshMVarLevels id
-      args := args.insert (expr, id, l2r, p)
-  for (expr, name, l2r, stx) in args do
+  let args ← elabRules ps.getElems
+  for (expr, name, l2r, stx) in args do withMainContext do
+    let expr ← if expr.isFVar then pure (← getLocalDeclFromUserName name).toExpr else pure expr
+    let location ← id.mapM fun name => do pure (← getLocalDeclFromUserName name)
     let goal ← getMainGoal
     let goalType ← match location with
     | none => do goal.getType
     | some l => do inferType l.toExpr
+    let introducedFrom := (← getMCtx).mvarCounter
     let ρ ← toHypInfo expr
-    let desired : Expr ← match (location, l2r) with
-    | (none, true) => do mkAppM ``flip #[mkConst ``impl]
-    | (some _, true) => do pure <| Lean.mkConst ``impl
-    | (none, false) => do pure <| Lean.mkConst ``impl
-    | (some _, false) => do mkAppM ``flip #[mkConst ``impl]
-    let (Ψ, res) ← subterm goalType desired l2r 0 ρ
+    let (Ψ, res) ← rewriteTarget goalType ρ location l2r
     match res with
     | .id => logWarningAt stx m!"Nothing to rewrite for {name}."
-    | .success ⟨r, _, _, p, _subgoals⟩ =>
-      -- TODO: set subgoals
-      let (p, _, Ψ') ← subrelInference p r desired
-      let Ψ := Ψ' ++ Ψ
+    | .success ⟨_, _, _, p, _subgoals⟩ =>
       withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"constraints") do
         trace[Meta.Tactic.grewrite]m!"{← Ψ.mapM (·.getType)}"
       withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"proof") do
         trace[Meta.Tactic.grewrite]m!"{p}"
-      search Ψ p ρ.rel location
+      search Ψ p ρ.rel location introducedFrom
 
 elab rw:rewrite : tactic =>
   algorithm rw
@@ -483,43 +486,19 @@ private def assertConstraints (ps : TSyntax `grw_assert) (ts : Syntax.TSepArray 
   | `(grw_assert| assert_constraints [$ps:rw,*] at $id:ident) => pure (ps, .some id.getId)
   | `(grw_assert| assert_constraints [$ps:rw,*]) => pure (ps, Option.none)
   | _ => throwError "Unsupported syntax"
-  let lctx ← getLCtx
-  -- Confirm all passed lemmas are in the local context
-  let mut args : List (Expr × Name × Bool × TSyntax `rw) := []
-  let mut location : Option LocalDecl := none
-  for ps' in lctx do
-    if let .some id := id then
-      if ps'.userName == id then
-      location := ps'
-  for p in ps.getElems do
-    let (id, l2r) ← match p with
-    | `(rw|← $i:ident) => do pure (i.getId, false)
-    | `(rw|$i:ident) => do pure (i.getId, true)
-    | s => throwError m!"syntax {s} is invalid."
-    let ld := lctx.findDecl? fun ld => if ld.userName == id then .some ld else Option.none
-    if let .some ld := ld then
-      args := args.insert (ld.toExpr, ld.userName, l2r, p)
-    else
-      let expr ← mkConstWithFreshMVarLevels id
-      args := args.insert (expr, id, l2r, p)
-  for (expr, name, l2r, stx) in args do
+  let args ← elabRules ps.getElems
+  for (expr, name, l2r, stx) in args do withMainContext do
+    let expr ← if expr.isFVar then pure (← getLocalDeclFromUserName name).toExpr else pure expr
+    let location ← id.mapM fun name => do pure (← getLocalDeclFromUserName name)
     let goal ← getMainGoal
     let goalType ← match location with
     | none => do goal.getType
     | some l => do inferType l.toExpr
     let ρ ← toHypInfo expr
-    let desired : Expr ← match (location, l2r) with
-    | (none, true) => do mkAppM ``flip #[mkConst ``impl]
-    | (some _, true) => do pure <| Lean.mkConst ``impl
-    | (none, false) => do pure <| Lean.mkConst ``impl
-    | (some _, false) => do mkAppM ``flip #[mkConst ``impl]
-    let (Ψ, res) ← subterm goalType desired l2r 0 ρ
+    let (Ψ, res) ← rewriteTarget goalType ρ location l2r
     match res with
     | .id => logWarningAt stx m!"Nothing to rewrite for {name}."
-    | .success ⟨r, _, _, p, _subgoals⟩ =>
-      -- TODO: set subgoals
-      let (p, _, Ψ') ← subrelInference p r desired
-      let Ψ := Ψ' ++ Ψ
+    | .success ⟨_, _, _, p, _subgoals⟩ =>
       let ts ← ts.getElems.mapM (fun t => do Elab.Tactic.elabTerm t.raw none)
       let Ψ ← Ψ.mapM (fun e => do e.getType)
       for (e, i) in Ψ.zipIdx do

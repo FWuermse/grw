@@ -165,4 +165,42 @@ example (A : Sort u) (c : Bool) (a b : A) :
     (match c with | true => a | false => b) = (if c then a else b) := by
   cases c <;> rfl
 
+example : ∃ n : Nat, n < 2 := by
+  have h : 1 < 2 := by decide
+  refine ⟨?_, ?_⟩
+  on_goal 2 =>
+    run_tac withMainContext do
+      withoutModifyingState do
+        let original ← getMainTarget
+        let args := original.getAppArgs
+        let witness := args[args.size - 2]!
+        unless witness.isMVar do throwError "Expected an opaque goal witness"
+        let info ← toHypInfo (← getLocalDeclFromUserName (Name.mkSimple "h")).toExpr
+        let (constraints, .success result) ← _root_.Tactic.subterm original (mkConst ``impl) false 0 info
+          | throwError "No rewrite"
+        if ← witness.mvarId!.isAssignedOrDelayedAssigned then
+          throwError "Matching assigned an existing goal witness"
+        let expected := mkAppN original.getAppFn (args.set! (args.size - 1) (mkNatLit 1))
+        unless ← isDefEq result.rewTo expected do throwError "Wrong opaque-witness replacement"
+        check result.rewPrf
+  on_goal 2 =>
+    grewrite [← h]
+    run_tac withMainContext do
+      let target ← getMainTarget
+      let args := target.getAppArgs
+      unless ← isDefEq args.back! (mkNatLit 1) do throwError "Opaque target was not rewritten"
+      if ← args[args.size - 2]!.mvarId!.isAssignedOrDelayedAssigned then
+        throwError "Rewriting assigned the existing witness"
+  all_goals first
+    | exact 0
+    | decide
+    | (try intros); apply Nat.lt_trans <;> assumption
+
+example (P Q R : Prop) (h₁ : P ↔ Q) (h₂ : Q ↔ R) (hp : P) : R := by
+  have hs : Subrel Iff impl := ⟨fun h => h.mp⟩
+  grewrite [h₁, h₂] at hp
+  guard_hyp hp : R
+  exact hp
+  all_goals first | exact hs | exact hs.subrelation
+
 end GrwTest.ConstraintGeneration.RocqParity

@@ -158,7 +158,8 @@ partial def dfs (goals : List MVarId) (hintDB : DiscrTree (Name × Nat)) (proofR
       s.restore
   return goals
 
-def search (Ψ : List MVarId) (prf : Expr) (proofRel : Expr) (d : Option LocalDecl) : TacticM Unit := do
+def search (Ψ : List MVarId) (prf : Expr) (proofRel : Expr) (d : Option LocalDecl)
+    (introducedFrom : Nat := 0) : TacticM Unit := do
   withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"search") do
   let env ← getEnv
   let mut hintDB := dbEx.getState env
@@ -168,13 +169,17 @@ def search (Ψ : List MVarId) (prf : Expr) (proofRel : Expr) (d : Option LocalDe
   for (n, r) in rels do
     hintDB ← hintDB.insert (← mkAppM ``relation #[.sort 0]) ⟨n, r⟩
   let _ ← dfs Ψ hintDB proofRel
+  let prf ← instantiateMVars prf
+  let obligations ← (← getMVars prf).toList.filterM fun id =>
+    return (← id.getDecl).index >= introducedFrom
   if let .some d := d then
     let goal ← getMainGoal
     let newExpr := Expr.app prf d.toExpr
     let (_, goal) ← goal.assertHypotheses #[{userName := d.userName, type := ← inferType newExpr, value := newExpr}]
     -- Check other APIs to preserve sequence (may me part of the Hypotheses APIs)
     let goal ← goal.tryClear d.fvarId
-    replaceMainGoal [goal]
+    let obligations ← obligations.filterM fun id => return !(← id.isAssignedOrDelayedAssigned)
+    replaceMainGoal (goal :: obligations)
     logInfo "right-to-left RW!"
   else
     let goal ← getMainGoal
@@ -182,4 +187,5 @@ def search (Ψ : List MVarId) (prf : Expr) (proofRel : Expr) (d : Option LocalDe
     subgoals ← tryTactic subgoals "unfold flip" (unfoldName ``flip)
     subgoals ← tryTactic subgoals "unfold impl" (unfoldName ``impl)
     subgoals ← tryTactic subgoals "unfold impl" (unfoldName ``all)
-    replaceMainGoal subgoals
+    let obligations ← obligations.filterM fun id => return !(← id.isAssignedOrDelayedAssigned)
+    replaceMainGoal (subgoals ++ obligations).eraseDups
