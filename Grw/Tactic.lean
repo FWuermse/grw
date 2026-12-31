@@ -12,6 +12,16 @@ import Grw.PaperTactic
 import Grw.ProofSearch
 import Batteries
 
+/-!
+Constraint generation follows Sozeau, *A New Look at Generalized Rewriting
+in Type Theory* (2009), Sub/AppSub, pp. 51–54 and §3.3, pp. 57–58:
+https://jfr.unibo.it/article/download/1574/1077
+Relation signatures and morphisms also follow Castéran & Sozeau,
+*A gentle introduction to type classes and relations in Coq* (2012):
+https://www.labri.fr/perso/casteran/CoqArt/TypeClassesTut/typeclassestut.pdf
+Shared-index dependent lifting extends the displayed nondependent AppSub rule.
+-/
+
 open Lean
 open Lean.Meta
 open Lean.Elab.Tactic
@@ -35,10 +45,11 @@ structure RewriteResultInfo where
   deriving BEq, Repr
 
 /--
-The Information about the hypothesis uses in a rewrite (e.g. `h` for `grewrite [h]`).
+Information about the lemma used in a rewrite (e.g. `h` for `grewrite [h]`).
 
-`prf`: Proof of the term (`h` in the above rewrite).
-`prf` must be of type `∀ ci,...,cj, r c1 c2` and the type of c1 and c2 is the carrier `car`. When variables are telescoped and not reassigned not during unification those locally bound vars are stored in `holes`.
+`prf` applies the lemma to fresh parameters, recorded in `holes`. Its type is
+`rel c1 c2`, with both endpoints in `car`. `source` retains the uninstantiated
+lemma.
 -/
 structure HypInfo where
   prf : Expr
@@ -48,18 +59,20 @@ structure HypInfo where
   c1 : Expr -- Lhs of rel
   c2 : Expr -- Rhs of rel
   holes : List MVarId
+  source : Expr -- Uninstantiated theorem, refreshed at every occurrence.
+  relationLCtx : LocalContext
+  relationInstances : LocalInstances
 
 private def toHypInfo (term : Expr) : MetaM HypInfo := do
-  let T ← inferType term
-  match T with
-  | .app (.app r lhs) rhs => do
-    pure ⟨term, ← inferType lhs, r, lhs.isSort, lhs, rhs, []⟩
-  | .forallE _ _ (.app (.app _ _) _) _ => do
-    -- TODO: recursive approach. Current approach only works for one bvar in Pi
-    let (exprs, _, .app (.app r lhs) rhs) ← forallMetaTelescope T | throwError "MetaTelescope broke structure of rw lemma"
-    let subgoals := exprs.map fun e => e.mvarId!
-    pure ⟨← mkAppM' term exprs, ← inferType lhs, r, lhs.isSort, lhs, rhs, subgoals.toList⟩
-  | _ => throwError "The given rewrite hypothesis {term}:{T} must be of the form ∀ Φs, R αs t u."
+  let T := (← inferType term).cleanupAnnotations
+  let (exprs, _, body) ← forallMetaTelescope T
+  let .app (.app r lhs) rhs := body.consumeMData
+    | throwError "The given rewrite hypothesis {term}:{T} must be of the form ∀ Φs, R αs t u."
+  let car ← inferType lhs
+  unless ← isDefEq (← inferType rhs) car do
+    throwError "The rewrite relation must have the same carrier on both sides"
+  pure ⟨mkAppN term exprs, car, r, lhs.isSort, lhs, rhs,
+    exprs.toList.map Expr.mvarId!, term, ← getLCtx, ← getLocalInstances⟩
 
 
 private def getRelType (r : Expr) : MetaM Expr := do
@@ -85,17 +98,21 @@ abbrev RWM  := ReaderT HypInfo MetaM <| List MVarId × RewriteResult
 private def srep : Nat → String
   | n => n.fold (fun _ _ s => s ++ "  ") ""
 
--- TODO: don't bother tracking the subgoals not to be solved via TCR. Lean will do that automatically.
-private def unify (t : Expr) (l2r : Bool) : RWM  := do
-  let ρ ← read
-  let lhs := if l2r then ρ.c1 else ρ.c2
-  let rhs := if l2r then ρ.c2 else ρ.c1
-  -- Take all initial holes and add collect the ones not reassigned to make them subgoals for the user to solve.
-  if ← isDefEq lhs t then
-    let subgoals ← ρ.holes.filterM fun mv => do pure !(← mv.isAssignedOrDelayedAssigned)
-    pure ([], .success ⟨ρ.rel, t, rhs, ρ.prf, subgoals.map mkMVar⟩)
-  else
-    pure ([], .id)
+/-- Sozeau (2009), §3.3, pp. 57–58: instantiate the lemma independently
+at each occurrence. Lean's depth scope keeps target metavariables rigid. -/
+private def unify (t : Expr) (l2r : Bool) : RWM := do
+  let source := (← read).source
+  let some matched ← commitWhenSome? (m := MetaM) do withNewMCtxDepth do
+    let source ← if let .const name _ := source then mkConstWithFreshMVarLevels name else pure source
+    let ρ ← toHypInfo source
+    let lhs := if l2r then ρ.c1 else ρ.c2
+    unless ← isDefEq lhs t do return none
+    return some (← abstractMVars ρ.prf)
+    | return ([], .id)
+  let (holes, _, prf) ← openAbstractMVarsResult matched
+  let .app (.app rel lhs) rhs := (← inferType prf).consumeMData
+    | throwError "Instantiating the rewrite lemma changed its relation"
+  return ([], .success ⟨rel, t, if l2r then rhs else lhs, prf, holes.toList⟩)
 
 /--
 Note from paper:
