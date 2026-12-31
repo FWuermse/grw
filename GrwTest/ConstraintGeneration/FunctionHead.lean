@@ -88,4 +88,36 @@ example (X Y : Nat → Prop) (h : subset X Y) (hp : X 0) : True := by
     (Subrel subset (pointwiseRelation Nat ?r));
   trivial
 
+private def inspectFunctionHead (original rule expected : Expr) (sideGoalCount : Nat) : MetaM Unit :=
+  withoutModifyingState do
+    let info ← toHypInfo rule
+    let (constraints, .success result) ← _root_.Tactic.subterm original none true 0 info
+      | throwError "No rewrite"
+    check result.rewPrf
+    unless ← isDefEq (← inferType result.rewPrf)
+        (mkApp2 result.rewCar original result.rewTo) do
+      throwError "Wrong proof type"
+    unless ← isDefEq result.rewTo expected do
+      throwError "Wrong result: {result.rewTo}"
+    let ruleIds ← result.rewMVars.flatMapM fun e => return (← getMVars e).toList
+    for id in ← getMVars (← instantiateMVars result.rewPrf) do
+      unless constraints.contains id || ruleIds.contains id do
+        throwError "Unreported proof hole: {← id.getType}"
+    unless result.rewMVars.length == sideGoalCount do
+      throwError "Lost lemma side goals"
+
+example (f g : Nat → Nat) (a : Nat) (h : f = g) : f (f a) = g (g a) := by
+  run_tac withMainContext do
+    let target ← getMainTarget
+    inspectFunctionHead target.getAppArgs[1]!
+      (← getLocalDeclFromUserName (Name.mkSimple "h")).toExpr target.getAppArgs[2]! 0
+  rw [h]
+
+example (f g : Nat → Nat) (a : Nat) (h : ∀ n : Nat, f = g) : f a = g a := by
+  run_tac withMainContext do
+    let target ← getMainTarget
+    inspectFunctionHead target.getAppArgs[1]!
+      (← getLocalDeclFromUserName (Name.mkSimple "h")).toExpr target.getAppArgs[2]! 1
+  exact congrArg (fun t => t a) (h 0)
+
 end GrwTest.ConstraintGeneration.FunctionHead

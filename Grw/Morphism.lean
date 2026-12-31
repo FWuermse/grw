@@ -80,7 +80,7 @@ notation:55 r " ⟶ " r' => respectful r⁻¹ r'
 Non-dependent pointwise lifting
 -/
 
-def pointwiseRelation (α : Sort u) {β : Sort u} (r : relation β) : relation (α → β) :=
+def pointwiseRelation (α : Sort u) {β : Sort v} (r : relation β) : relation (α → β) :=
   fun f g => ∀ a, r (f a) (g a)
 
 /-
@@ -818,7 +818,7 @@ theorem trans_morphism : Transitive r → Proper (r ⟶ r ⟹ impl) r := by
   assumption
 
 @[grw]
-def forall_relation {α: Sort u} {P: α → Sort u}
+def forall_relation {α: Sort u} {P: α → Sort v}
     (sig: forall a, relation (P a)): relation (forall x, P x) :=
   fun f g => forall a, sig a (f a) (g a)
 

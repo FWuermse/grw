@@ -75,16 +75,6 @@ private def toHypInfo (term : Expr) : MetaM HypInfo := do
     exprs.toList.map Expr.mvarId!, term, ← getLCtx, ← getLocalInstances⟩
 
 
-private def getRelType (r : Expr) : MetaM Expr := do
-  match r with
-  | .app (.const ``relation _) T => pure T
-  | .forallE _ T (.forallE _ T' b _) _ =>
-    if T == T' && b == .sort 0 then
-      return T
-    else
-      throwError "You tried to get the type of a relation but {r} is not a relation."
-  | _ => throwError "You tried to get the type of a relation but {r} is not a relation."
-
 /--
 `id` is when we don't rewrite because no subterm can't be unified (ATOM or binary APP).
 `success` successful subterm rewrite.
@@ -92,6 +82,7 @@ private def getRelType (r : Expr) : MetaM Expr := do
 inductive RewriteResult where
   | id
   | success (r : RewriteResultInfo)
+  deriving Inhabited
 
 abbrev RWM  := ReaderT HypInfo MetaM <| List MVarId × RewriteResult
 
@@ -132,129 +123,180 @@ private def unifyStar (t : Expr) (l2r : Bool) : RWM := do
   else
     pure ([], .id)
 
-private def respectfulN (mvars : List Expr) : MetaM  Expr :=
-  match mvars with
-  | x :: [] => pure x
-  | x :: xs => do mkAppM ``respectful #[x, ← respectfulN xs]
-  | _ => throwError "Cannot create empty respectful chain."
-
 /--
-We use this inference function whenever we failed passing the expected relation (←) or (→).
-This can happend if the algorithm immediately unifies and returns for instance.
+Sozeau (2009), Sub/AppSub, pp. 51–54: retain the coercion obligation
+when the generated relation differs from the enclosing relation. Explicit
+endpoints keep the directed proof free of additional inference holes.
 -/
-private def subrelInference (p : Expr) (r : Expr) (desiredRel : Expr) : MetaM (Expr × Expr × List MVarId) := do
+private def subrelInference (p : Expr) (r : Expr) (desiredRel : Expr)
+    (lhs? rhs? : Option Expr := none) : MetaM (Expr × Expr × List MVarId) := do
   if r == desiredRel then
     pure (p, desiredRel, [])
   else
     let constraint ← mkFreshExprMVar <| ← mkAppM ``Subrel #[r, desiredRel]
-    let prf ← mkAppOptM ``Subrel.subrelation #[none, r, desiredRel, constraint, none, none, p]
+    let prf ← mkAppOptM ``Subrel.subrelation #[none, r, desiredRel, constraint, lhs?, rhs?, p]
     pure (prf, desiredRel, [constraint.mvarId!])
 
-/--
-`rew` always succeeds and returns a tuple (Ψ, R, τ', p) with the output constraints, a relation R, a new term τ' and a proof p : R τ τ'. In case no rewrite happens we can just have an application of ATOM.
-This output tuple represents the proof sekelton that is used in the proof search.
--/
-partial def subterm (t : Expr) (desiredRel : Option Expr) (l2r : Bool) (depth : Nat) : RWM  := do
-  withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"{srep <| depth}subterm Ψ ({t}) ρ") do
+private structure ApplicationSignature where
+  signature : Expr
+  argumentRelations : Array (Option Expr)
+  resultRelation : Expr
+  constraints : List MVarId
+
+/-- Build the AppSub signature (Sozeau 2009, pp. 51–54). The displayed rule
+assumes nondependent arrows. Shared dependent indices extend it with the
+existing forall_relation from Coq's Morphisms library. Relation families are allocated outside their indices. -/
+private partial def applicationSignature (type : Expr) (args : Array Expr)
+    (rewrites : Array RewriteResult) (desiredRel : Option Expr) (pointwise : Bool)
+    (ρ : HypInfo) : MetaM ApplicationSignature := do
+  let outer ← read
+  let rec build (type : Expr) (index : Nat) (indices values : Array Expr) :
+      MetaM ApplicationSignature := do
+    let freshRelation (domain : Expr) : MetaM (Expr × Expr × MVarId) := do
+      let familyType ← instantiateMVars (← mkForallFVars indices (← mkAppM ``relation #[domain]))
+      let family ← if ← MetavarContext.isWellFormed ρ.relationLCtx familyType then
+          mkFreshExprMVarAt ρ.relationLCtx ρ.relationInstances familyType
+        else mkFreshExprMVarAt outer.lctx outer.localInstances familyType
+      return (mkAppN family indices, mkAppN family values, family.mvarId!)
+    if index == args.size then
+      if let some rel := desiredRel then
+        if ← commitWhen (isDefEq (← inferType rel) (← mkAppM ``relation #[type])) then
+          return ⟨rel, #[], rel, []⟩
+      let (rel, actual, id) ← freshRelation type
+      return ⟨rel, #[], actual, [id]⟩
+    let .forallE n domain body bi ← whnf type
+      | throwError "Expected a function in application rewriting"
+    if body.hasLooseBVar 0 then
+      if rewrites[index]! matches .success _ then
+        throwError "Cannot rewrite a dependent argument without transporting subsequent arguments"
+      return ← withLocalDecl n bi domain fun x => do
+        let rest ← build (body.instantiate1 x) (index + 1) (indices.push x) (values.push args[index]!)
+        let signature ← mkAppM ``forall_relation #[← mkLambdaFVars #[x] rest.signature]
+        return { rest with signature, argumentRelations := #[none] ++ rest.argumentRelations }
+    let rest ← build body (index + 1) indices values
+    if pointwise then
+      let signature ← mkAppM ``pointwiseRelation #[domain, rest.signature]
+      return { rest with signature, argumentRelations := #[none] ++ rest.argumentRelations }
+    let (rel, actual, constraints) ← match rewrites[index]! with
+      | .success rewrite => do
+        if indices.isEmpty || (← commitWhen (isDefEq (← inferType rewrite.rewCar)
+            (← mkAppM ``relation #[domain]))) then
+          pure (rewrite.rewCar, rewrite.rewCar, ([] : List MVarId))
+        else
+          let (rel, actual, id) ← freshRelation domain
+          pure (rel, actual, [id])
+      | .id => do
+        let (rel, actual, id) ← freshRelation domain
+        pure (rel, actual, [id])
+    let signature ← mkAppM ``respectful #[rel, rest.signature]
+    return { rest with
+      signature := signature
+      argumentRelations := #[some actual] ++ rest.argumentRelations
+      constraints := constraints ++ rest.constraints }
+  build type 0 #[] #[]
+
+/-- Traverse original occurrences and return a directed proof skeleton with
+all generated constraints. Replacements are never visited again. -/
+partial def subterm (t : Expr) (desiredRel : Option Expr) (l2r : Bool) (depth : Nat) : RWM := do
+  let assignedHead := t.getAppFn.isMVar
+  let t ← instantiateMVars t
+  let t := if assignedHead then t.headBeta else t
+  withTraceNode `Meta.Tactic.grewrite (fun _ => return m!"{srep depth}subterm ({t})") do
   let ρ ← read
-  if let (Ψ', .success res) ← unify t l2r ρ then
-    trace[Meta.Tactic.grewrite] "{srep depth} |UNIFY⇓ {res.rewFrom} ↝ {res.rewTo}"
-    return (Ψ', .success res)
+  if let (constraints, .success result) ← unify t l2r ρ then
+    return (constraints, .success result)
   match t with
-  /-
-  We iterate over the args of an app and build a proof for Proper (prf arg₁ ==> ... ==> prf argₙ) f.
-  If the first arguments are all id we can optimize the proof by leaving this part of an app composed e.g.:
-  Proper (prf arg₃ ==> ... ==> prf argₙ) (f arg₁ arg₂)
-
-  In case we want to rewrite f directly we have to use a different approach. In that case we chain all arguments in a pointwise_relation and conclude with a final subrelation. Note the invariant that a rewrite on f implies that ρ cannot be applied to any of f's arguments directly but possibly its subterms.
-
-  Ψ collects the constraints (holes in the proof).
-  respectfulList collects info about recursive rewrites on the app args.
-  -/
-  | .app f _ => do
-    let Tf ← whnf <| ← inferType f
-    if let .some (_, _) := Tf.arrow? then
-      let mut fn := f.getAppFn
-      let appArgs ← t.getAppArgs.mapM fun t => do pure (t, ← inferType t)
-      let mut prefixId := true
-      let mut Ψ := []
-      let mut respectfulList := []
-      let mut prfArgs := []
-      let mut rewMVars := []
-      let mut u := fn
-      -- If ρ matches f of an application f a b then ρ cannot match any other aplicant directly
-      if let (_, .success res) ← unify fn l2r ρ then
-        let rel ← mkFreshExprMVar <| ← mkAppM ``relation #[← inferType t]
-        let prf ← appArgs.foldrM (fun (_, T) acc => mkAppM ``pointwiseRelation #[T, acc]) rel
-        let sub ← mkFreshExprMVar <| ← mkAppM ``Subrel #[res.rewCar, prf]
+  | .mdata _ body => subterm body desiredRel l2r depth
+  | .letE _ _ value body _ => subterm (body.instantiate1 value) desiredRel l2r depth
+  | .app .. => do
+    let mut fn := t.getAppFn
+    let originalArgs := t.getAppArgs
+    let mut head := RewriteResult.id
+    let mut offset := 0
+    -- Visit original partial applications, longest first, as binary traversal does.
+    for index in [:originalArgs.size] do
+      let count := originalArgs.size - index - 1
+      let originalPrefix := mkAppN t.getAppFn (originalArgs.extract 0 count)
+      if let (_, .success result) ← unify originalPrefix l2r ρ then
+        fn := originalPrefix
+        offset := count
+        head := .success result
+        break
+    let args := originalArgs.extract offset originalArgs.size
+    let mut prefixId := head matches .id
+    let mut start := 0
+    let mut type ← inferType fn
+    let mut arguments := #[]
+    for index in [:args.size] do
+      let .forallE _ domain body _ ← whnf type
+        | throwError "Expected a function in application rewriting"
+      let argumentRel ← mkFreshExprMVar <| ← mkAppM ``relation #[domain]
+      let (constraints, rewrite) ← subterm args[index]! argumentRel l2r (depth + 1) ρ
+      if body.hasLooseBVar 0 && (rewrite matches .success _) then
+        throwError "Cannot rewrite a dependent argument without transporting subsequent arguments"
+      type := body.instantiate1 args[index]!
+      if prefixId && (rewrite matches .id) then
+        fn := mkApp fn args[index]!
+        start := index + 1
+      else
+        prefixId := false
+        arguments := arguments.push (constraints, rewrite)
+    if prefixId then return ([], .id)
+    let args := args.extract start args.size
+    let rewrites := arguments.map Prod.snd
+    let pointwise := (head matches .success _) && rewrites.all (· matches .id)
+    let expected := if head matches .success _ then none else desiredRel
+    let info ← applicationSignature (← inferType fn) args rewrites expected pointwise ρ
+    let mut Ψ := []
+    let mut rewMVars := []
+    let (u, p, proper?) ← match head with
+      | .id => do
+        let proper ← mkFreshExprMVar <| ← mkAppM ``Proper #[info.signature, fn]
+        pure (fn, ← mkAppOptM ``Proper.proper #[none, none, none, proper], some proper.mvarId!)
+      | .success rewrite => do
+        if pointwise then Ψ := Ψ ++ info.constraints
+        let sub ← mkFreshExprMVar <| ← mkAppM ``Subrel #[rewrite.rewCar, info.signature]
         Ψ := Ψ ++ [sub.mvarId!]
-        let headGoals := res.rewMVars
-        let p ← mkAppOptM ``Subrel.subrelation <| #[none, none, none, sub, none, none, res.rewPrf] ++ appArgs.map fun (t, _) => .some t
-        u := mkAppN res.rewTo <| appArgs.map Prod.fst
-        let (Ψ'', snd) ← subterm u desiredRel l2r (depth + 1)
-        -- TODO: include both shadowed rels in psi
-        if let .success res := snd then do
-          let desiredRel ← match desiredRel with
-          | some r => do
-            if (← getRelType (← inferType r)) == .sort 0 then
-              mkAppM ``flip #[mkConst ``impl]
-            else
-              pure r
-          | none => pure rel
-          let (p₁, rel, Ψ₁) ← subrelInference p rel desiredRel
-          let (p₂, _, Ψ₂) ← subrelInference res.rewPrf res.rewCar desiredRel
-          -- Invariant: all desired rels are Prop and transitive and res is of desired rel
-          let tr ← mkFreshExprMVar <| ← mkAppOptM ``Transitive #[none, rel]
-          let p ← mkAppOptM ``Transitive.trans #[none, none, tr, t, u, res.rewTo, p₁, p₂]
-          trace[Meta.Tactic.grewrite] "{srep depth} |APP - MULTI f RW {t}"
-          return (Ψ ++ Ψ'' ++ Ψ₁ ++ Ψ₂ ++ [tr.mvarId!], .success ⟨rel, t, res.rewTo, p, headGoals ++ res.rewMVars⟩)
-        trace[Meta.Tactic.grewrite] "{srep depth} |APP - SINGLE f RW {t}"
-        return ([rel.mvarId!, sub.mvarId!], .success ⟨rel, t, u, p, headGoals⟩)
-      for (t, T) in appArgs do
-        let desiredRel ← mkFreshExprMVar <| ← mkAppM ``relation #[T]
-        let (Ψ', res) ← subterm t desiredRel l2r (depth+1) ρ
-        if prefixId then
-          if let .id := res then
-            -- If id happens at the beginning of an app we don't need to consider it
-            fn := .app fn t
-            u := .app u t
-            continue
-          else
-            -- As soon as we hit a success rw we need to include further ids in the overall proof
-            prefixId := false
-        let _ ← match res with
-        | .id =>
-          let rel ← mkFreshExprMVar <| ← mkAppM ``relation #[T]
-          let proxy ← mkFreshExprMVar <| ← mkAppM ``ProperProxy #[rel, t]
-          let proxyPrf ← mkAppOptM ``ProperProxy.proxy #[none, none, none, proxy]
-          respectfulList := respectfulList ++ [rel]
-          Ψ := Ψ ++ [rel.mvarId!, proxy.mvarId!]
-          prfArgs := prfArgs ++ [proxyPrf]
-          u := .app u t
-        | .success rew =>
-          respectfulList := respectfulList ++ [rew.rewCar]
-          Ψ := Ψ ++ Ψ'
-          prfArgs := prfArgs ++ [rew.rewPrf]
-          u := .app u rew.rewTo
-          rewMVars := rew.rewMVars ++ rewMVars
-      if prefixId then
-        trace[Meta.Tactic.grewrite] "{srep depth} |APP - ALL ID {t}"
-        return (Ψ, .id)
-      let rel ← match desiredRel with
-      | .some rel => pure rel
-      -- TODO: is it ever none?
-      | .none => mkFreshExprMVar <| ← mkAppM ``relation #[appArgs.toList.getLast!.snd]
-      respectfulList := respectfulList ++ [rel]
-      let respectful ← respectfulN respectfulList
-      let prp ← mkFreshExprMVar <| ← mkAppM ``Proper #[respectful, fn]
-      let prfs := prfArgs.toArray.flatMap (#[none, none, .some .])
-      let p ← mkAppOptM ``Proper.proper <| #[none, none, none, prp] ++ prfs
-      if rel.isMVar then
-        Ψ := Ψ ++ [rel.mvarId!]
-      trace[Meta.Tactic.grewrite] "{srep depth} |APP {t}"
-      return (Ψ ++ [prp.mvarId!], .success ⟨respectfulList.getLast!, t, u, p, rewMVars⟩)
-    else
-      pure ([], .id)
+        let lhs := if l2r then fn else rewrite.rewTo
+        let rhs := if l2r then rewrite.rewTo else fn
+        let proof ← mkAppOptM ``Subrel.subrelation
+          #[none, rewrite.rewCar, info.signature, sub, lhs, rhs, rewrite.rewPrf]
+        rewMVars := rewrite.rewMVars
+        pure (rewrite.rewTo, proof, none)
+    let mut u := u
+    let mut prfArgs := #[]
+    for index in [:args.size] do
+      Ψ := Ψ ++ arguments[index]!.1
+      let old := args[index]!
+      match info.argumentRelations[index]! with
+      | none =>
+        prfArgs := prfArgs.push old
+        u := mkApp u old
+      | some rel => do
+        if let .mvar id := rel.getAppFn then do
+          if info.constraints.contains id && !Ψ.contains id then
+            Ψ := Ψ ++ [id]
+        let (replacement, argProof) ← match rewrites[index]! with
+          | .id => do
+            let proxy ← mkFreshExprMVar <| ← mkAppM ``ProperProxy #[rel, old]
+            Ψ := Ψ ++ [proxy.mvarId!]
+            pure (old, ← mkAppOptM ``ProperProxy.proxy #[none, none, none, proxy])
+          | .success rewrite => do
+            let lhs := if l2r then old else rewrite.rewTo
+            let rhs := if l2r then rewrite.rewTo else old
+            let (converted, _, extra) ← subrelInference rewrite.rewPrf rewrite.rewCar rel lhs rhs
+            Ψ := Ψ ++ extra
+            rewMVars := rewMVars ++ rewrite.rewMVars
+            pure (rewrite.rewTo, converted)
+        prfArgs := prfArgs ++ (if l2r then #[old, replacement, argProof] else #[replacement, old, argProof])
+        u := mkApp u replacement
+    for id in info.constraints do
+      unless Ψ.contains id do Ψ := Ψ ++ [id]
+    if info.resultRelation.isMVar && !Ψ.contains info.resultRelation.mvarId! then
+      Ψ := Ψ ++ [info.resultRelation.mvarId!]
+    if let some proper := proper? then Ψ := Ψ ++ [proper]
+    return (Ψ.eraseDups, .success
+      ⟨info.resultRelation, t, u, mkAppN p prfArgs, rewMVars⟩)
   | .lam n T _b i => do
     trace[Meta.Tactic.grewrite] "{srep depth} |LAM {t}"
     lambdaTelescope t fun _xs b => do
