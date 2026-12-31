@@ -206,6 +206,71 @@ private partial def closeBinderConstraints (x : Expr) (outer : Meta.Context)
       constraints := constraints ++ [replacement]
   return (constraints.eraseDups, ruleIds.map fun id => mkMVar (closed.getD id id))
 
+/-- Lean's match compiler can include unused dependent proof discriminants.
+For a Boolean match, expose the equivalent conditional and certify that step
+by cases, so equality rewriting does not change those hidden proof types. -/
+private def normalizeBoolMatcher (t : Expr) : MetaM (Expr × Option Expr) := do
+  let some matcher ← matchMatcherApp? t | return (t, none)
+  let some discr := matcher.discrs[0]? | return (t, none)
+  unless discr.isFVar && (← isDefEq (← inferType discr) (mkConst ``Bool)) do
+    return (t, none)
+  unless ← (matcher.discrs.extract 1 matcher.discrs.size).allM isProof do
+    return (t, none)
+  let type ← inferType t
+  if type.containsFVar discr.fvarId! then return (t, none)
+  let some result ← observing? (m := MetaM) do
+    let yes ← whnf (t.replace fun e => if e == discr then some (mkConst ``Bool.true) else none)
+    let no ← whnf (t.replace fun e => if e == discr then some (mkConst ``Bool.false) else none)
+    let condition ← mkEq discr (mkConst ``Bool.true)
+    let decision ← synthInstance (mkApp (mkConst ``Decidable) condition)
+    let normalized ← mkAppOptM ``ite #[some type, some condition, some decision, some yes, some no]
+    let goal ← mkFreshExprMVar (← mkEq t normalized)
+    for branch in ← goal.mvarId!.cases discr.fvarId! do
+      branch.mvarId.refl
+    return (normalized, some (← instantiateMVars goal))
+    | return (t, none)
+  return result
+
+/-- Rocq falls back to one Leibniz rewrite inside primitive match expressions.
+The conversion to equality remains an obligation. -/
+private def rewriteMatcher (t : Expr) (l2r : Bool) : RWM := do
+  let ρ ← read
+  let outer ← (read : MetaM Meta.Context)
+  let (subject, normalization?) ← normalizeBoolMatcher t
+  let found ← IO.mkRef (none : Option (List MVarId × RewriteResultInfo))
+  forEachExpr' subject fun candidate => do
+    if (← found.get).isSome then return false
+    let escaped (e : Expr) := e.hasLooseBVars || (e.find? fun e =>
+      match e with
+      | .fvar id => !outer.lctx.contains id
+      | _ => false).isSome
+    if escaped candidate || escaped (← inferType candidate) then return true
+    let attempt ← commitWhenSome? (m := MetaM) do
+      let (_, .success result) ← withLCtx outer.lctx outer.localInstances <| unify candidate l2r ρ
+        | return none
+      let eq ← mkAppOptM ``Eq #[some (← inferType candidate)]
+      let lhs := if l2r then candidate else result.rewTo
+      let rhs := if l2r then result.rewTo else candidate
+      try
+        let (equality, _, constraints) ← withLCtx outer.lctx outer.localInstances <|
+          subrelInference result.rewPrf result.rewCar eq lhs rhs
+        let goal ← mkFreshExprMVar (mkConst ``True)
+        let rewritten ← goal.mvarId!.rewrite subject equality (!l2r) { occs := .pos [1] }
+        let proof ← match normalization? with
+          | none => pure rewritten.eqProof
+          | some normalization => mkEqTrans normalization rewritten.eqProof
+        let proof ← if l2r then pure proof else mkEqSymm proof
+        let relation ← mkAppOptM ``Eq #[some (← inferType t)]
+        return some (constraints, RewriteResultInfo.mk relation t rewritten.eNew proof result.rewMVars)
+      catch ex =>
+        trace[Meta.Tactic.grewrite] "Primitive rewrite of {candidate} failed: {ex.toMessageData}"
+        return none
+    let some result := attempt | return true
+    found.set (some result)
+    return false
+  if let some (constraints, result) ← found.get then return (constraints, .success result)
+  return ([], .id)
+
 /-- Traverse original occurrences and return a directed proof skeleton with
 all generated constraints. Replacements are never visited again. -/
 partial def subterm (t : Expr) (desiredRel : Option Expr) (l2r : Bool) (depth : Nat) : RWM := do
@@ -220,6 +285,9 @@ partial def subterm (t : Expr) (desiredRel : Option Expr) (l2r : Bool) (depth : 
   | .mdata _ body => subterm body desiredRel l2r depth
   | .letE _ _ value body _ => subterm (body.instantiate1 value) desiredRel l2r depth
   | .app .. => do
+    let conditional := t.getAppFn.isConstOf ``ite || t.getAppFn.isConstOf ``dite ||
+      t.getAppFn.isConstOf ``cond
+    if conditional || (← isMatcherApp t) then return ← rewriteMatcher t l2r ρ
     let mut fn := t.getAppFn
     let originalArgs := t.getAppArgs
     let mut head := RewriteResult.id
